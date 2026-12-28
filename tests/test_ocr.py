@@ -96,19 +96,68 @@ def test_run_skips_malformed_and_blank_tokens_and_clamps_confidence() -> None:
     fake_output = [
         [
             ([[1, 2], [3, 4]], ("  Valid Line  ", 1.5)),
+            ([[5, 6], [7, 8]], ("Low Conf", -0.25)),
+            ([[9, 10], [11, 12]], ("Exact Zero", 0.0)),
+            ([[13, 14], [15, 16]], ("Exact One", 1.0)),
             ([[1, 2], [3, 4]], ("   ", 0.8)),
+            ([[1, 2], [3, 4]], (None, 0.8)),
             ([[1, 2], [3, 4]], ("Bad Conf", "not-a-float")),
+            ([[1, 2], [3, 4]], ("NaN Conf", float("nan"))),
+            ([[1, 2], [3, 4]], ("Inf Conf", float("inf"))),
+            ([[1, 2], [3, 4]], ("Bool Conf", True)),
             ("bad-entry",),
+            ([[1, 2]], "bad-text-info"),
         ]
     ]
     engine = OCREngine(ocr_client=_FakePaddleOCR(fake_output))
 
     result = engine.run(_FakeImage((50, 50, 3)), page_number=1)
 
-    assert result.raw_text == "Valid Line"
-    assert len(result.tokens) == 1
-    assert result.tokens[0].confidence == 1.0
-    assert result.mean_confidence == 1.0
+    assert result.raw_text == "Valid Line\nLow Conf\nExact Zero\nExact One"
+    assert [t.text for t in result.tokens] == [
+        "Valid Line",
+        "Low Conf",
+        "Exact Zero",
+        "Exact One",
+    ]
+    assert [t.confidence for t in result.tokens] == [1.0, 0.0, 0.0, 1.0]
+    assert result.tokens[0].bbox == [[1.0, 2.0], [3.0, 4.0]]
+    assert result.mean_confidence == pytest.approx(0.5)
+
+
+def test_run_handles_unexpected_output_shapes_and_malformed_bboxes() -> None:
+    for unexpected in ({"lines": []}, "unexpected", 42, ["not-a-list"]):
+        result = OCREngine(ocr_client=_FakePaddleOCR(unexpected)).run(
+            _FakeImage((32, 32, 3)), page_number=1
+        )
+        assert result.raw_text == ""
+        assert result.tokens == []
+        assert result.mean_confidence == 0.0
+
+    # Malformed/non-finite bboxes degrade to [] while retaining valid text and confidence.
+    malformed_bbox_output = [
+        [
+            ([[0, 0], [10]], ("Short Point", 0.8)),
+            ([[0, 0], [float("nan"), 5]], ("NaN Point", 0.6)),
+            ("not-a-bbox", ("String BBox", 1.0)),
+            ([[2, 3], [12, 3], [12, 13], [2, 13]], ("Good BBox", 0.9)),
+        ]
+    ]
+    result = OCREngine(ocr_client=_FakePaddleOCR(malformed_bbox_output)).run(
+        _FakeImage((32, 32, 3)), page_number=3
+    )
+    assert result.page_number == 3
+    assert [t.text for t in result.tokens] == [
+        "Short Point",
+        "NaN Point",
+        "String BBox",
+        "Good BBox",
+    ]
+    assert result.tokens[0].bbox == []
+    assert result.tokens[1].bbox == []
+    assert result.tokens[2].bbox == []
+    assert result.tokens[3].bbox == [[2.0, 3.0], [12.0, 3.0], [12.0, 13.0], [2.0, 13.0]]
+    assert result.mean_confidence == pytest.approx((0.8 + 0.6 + 1.0 + 0.9) / 4)
 
 
 def test_run_rejects_invalid_inputs() -> None:

@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from veridoc.extraction import extract_date, extract_fields, extract_items
-from veridoc.schemas import OCRResult
+from veridoc.extraction import (
+    extract_date,
+    extract_fields,
+    extract_fields_with_diagnostics,
+    extract_items,
+)
+from veridoc.schemas import OCRResult, OCRToken
 
 
 def test_extract_fields_indian_receipt() -> None:
@@ -238,3 +243,123 @@ def test_numeric_ocr_cleanup_rejects_pure_letter_confusion_tokens() -> None:
     assert result["subtotal"] is None
     assert result["tax"] is None
     assert result["total"] is None
+
+
+def test_column_first_reversed_bakery_layout() -> None:
+    text = (
+        "GOLDEN CRUST BAKERY\n"
+        "Receipt No. GC-2026-082\n"
+        "Date: 2026-10-22\n"
+        "PRICE\nQTY\nITEM\n"
+        "$8.50\n2\nMultigrain Bread\n"
+        "$9.75\n3\nCinnamon Rol1\n"
+        "$4.25\n1\nLemon Tart slice\n"
+        "$3.50\n1\nHot Chocolate\n"
+        "$26.00\nSubtotal\n"
+        "$2.08\nTax (8%)\n"
+        "$28.08\nTOTAL\n"
+    )
+    result = extract_fields(text)
+    assert set(result.keys()) == {
+        "merchant", "invoice_number", "date", "items", "subtotal", "tax", "total"
+    }
+    assert result["merchant"] == "GOLDEN CRUST BAKERY"
+    assert result["invoice_number"] == "GC-2026-082"
+    assert result["date"] == "2026-10-22"
+    assert result["items"] == [
+        {"name": "Multigrain Bread", "quantity": 2.0, "price": 8.5},
+        {"name": "Cinnamon Rol1", "quantity": 3.0, "price": 9.75},
+        {"name": "Lemon Tart slice", "quantity": 1.0, "price": 4.25},
+        {"name": "Hot Chocolate", "quantity": 1.0, "price": 3.5},
+    ]
+    assert result["subtotal"] == 26.0
+    assert result["tax"] == 2.08
+    assert result["total"] == 28.08
+
+
+def test_row_first_columnar_bakery_layout() -> None:
+    text = (
+        "GOLDEN CRUST BAKERY\n"
+        "Receipt No. GC-2026-082\n"
+        "Date: 2026-10-22\n"
+        "ITEM\nQTY\nPRICE\n"
+        "Multigrain Bread\n2\n$8.50\n"
+        "Cinnamon Rol1\n3\n$9.75\n"
+        "Lemon Tart slice\n1\n$4.25\n"
+        "Hot Chocolate\n1\n$3.50\n"
+        "Subtotal\n$26.00\n"
+        "Tax (8%)\n$2.08\n"
+        "TOTAL\n$28.08\n"
+    )
+    result = extract_fields(text)
+    assert result["items"] == [
+        {"name": "Multigrain Bread", "quantity": 2.0, "price": 8.5},
+        {"name": "Cinnamon Rol1", "quantity": 3.0, "price": 9.75},
+        {"name": "Lemon Tart slice", "quantity": 1.0, "price": 4.25},
+        {"name": "Hot Chocolate", "quantity": 1.0, "price": 3.5},
+    ]
+    assert result["subtotal"] == 26.0
+    assert result["tax"] == 2.08
+    assert result["total"] == 28.08
+
+
+def test_bbox_row_reconstruction_and_leading_qty_and_sku_cleanup() -> None:
+    tokens = [
+        OCRToken(text="CityCare Pharmacy", confidence=0.98, bbox=[[10, 10], [200, 10], [200, 30], [10, 30]]),
+        OCRToken(text="Ref: CC-9914", confidence=0.95, bbox=[[10, 40], [140, 40], [140, 60], [10, 60]]),
+        OCRToken(text="Rs. 240.00", confidence=0.96, bbox=[[300, 80], [380, 80], [380, 100], [300, 100]]),
+        OCRToken(text="PH-104 Vitamin D3", confidence=0.94, bbox=[[10, 80], [200, 80], [200, 100], [10, 100]]),
+        OCRToken(text="1", confidence=0.97, bbox=[[240, 80], [255, 80], [255, 100], [240, 100]]),
+        OCRToken(text="2x Cappuccino", confidence=0.95, bbox=[[10, 115], [160, 115], [160, 135], [10, 135]]),
+        OCRToken(text="7.60", confidence=0.95, bbox=[[300, 115], [360, 115], [360, 135], [300, 135]]),
+        OCRToken(text="Total:", confidence=0.97, bbox=[[10, 150], [80, 150], [80, 170], [10, 170]]),
+        OCRToken(text="Rs. 247.60", confidence=0.96, bbox=[[300, 150], [380, 150], [380, 170], [300, 170]]),
+    ]
+    ocr_result = OCRResult(page_number=1, raw_text="\n".join(t.text for t in tokens), tokens=tokens)
+    result = extract_fields(ocr_result.raw_text, ocr_result=ocr_result)
+
+    assert result["merchant"] == "CityCare Pharmacy"
+    assert result["invoice_number"] == "CC-9914"
+    assert result["items"] == [
+        {"name": "Vitamin D3", "quantity": 1.0, "price": 240.0},
+        {"name": "Cappuccino", "quantity": 2.0, "price": 7.6},
+    ]
+    assert result["total"] == 247.6
+
+
+def test_multiline_description_and_diagnostics_for_ambiguous_values() -> None:
+    text = (
+        "Harbor Market\n"
+        "Date: 04/05/2026\n"
+        "Organic Cold Pressed\n"
+        "Olive Oil\n"
+        "2 x 15.00 30.00\n"
+        "Total: 30.00\n"
+        "Grand Total: 32.00\n"
+    )
+    extracted, diagnostics = extract_fields_with_diagnostics(text)
+    assert set(extracted.keys()) == {
+        "merchant", "invoice_number", "date", "items", "subtotal", "tax", "total"
+    }
+    assert extracted["items"] == [
+        {"name": "Organic Cold Pressed Olive Oil", "quantity": 2.0, "price": 30.0}
+    ]
+    # Strong label 'Grand Total' wins over generic 'Total'.
+    assert extracted["total"] == 32.0
+    assert any("Ambiguous date" in note for note in diagnostics)
+    assert any("Ambiguous 'total'" in note for note in diagnostics)
+    assert any("Missing 'invoice_number'" in note for note in diagnostics)
+
+
+def test_columnar_headers_only_and_malformed_qty_and_trailing_triple() -> None:
+    headers_only = extract_fields("PRICE\nQTY\nITEM\nSubtotal\nTax (8%)\nTOTAL\n")
+    assert headers_only["merchant"] is None
+    assert headers_only["items"] == []
+    assert headers_only["total"] is None
+
+    bad_qty = extract_fields("ITEM\nQTY\nPRICE\nCroissant\n?\n$4.50\nSubtotal\n$4.50\n")
+    assert bad_qty["items"] == [{"name": "Croissant", "quantity": None, "price": 4.5}]
+    assert bad_qty["subtotal"] == 4.5
+
+    incomplete = extract_fields("ITEM\nQTY\nPRICE\nMuffin\n2\n")
+    assert incomplete["items"] == []
