@@ -864,3 +864,160 @@ def test_evaluate_reliability_validation_errors() -> None:
     )
     with pytest.raises(ValueError, match="missing baseline_confidence"):
         evaluate_reliability({"d1": comp_no_conf}, gt)
+
+
+class _FakeCompareBatchPipeline:
+    """Mock pipeline exposing compare() for CLI reliability integration tests."""
+
+    def __init__(
+        self,
+        comparisons: dict[str, PipelineComparisonResult],
+        fail_on_stem: str | None = None,
+        exc: Exception | None = None,
+    ) -> None:
+        self.comparisons = comparisons
+        self.fail_on_stem = fail_on_stem
+        self.exc = exc
+        self.calls: list[tuple[int, str]] = []
+
+    def compare(self, file_path: Path) -> PipelineComparisonResult:
+        self.calls.append((id(self), file_path.stem))
+        if self.exc is not None and (
+            self.fail_on_stem is None or file_path.stem == self.fail_on_stem
+        ):
+            raise self.exc
+        return self.comparisons[file_path.stem]
+
+
+def test_cli_compare_pipeline_exports_reliability_and_keeps_reports_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_dir, gt_dir, out_dir, _ = _setup_batch_dirs(tmp_path)
+    comparisons = {
+        "doc_a": PipelineComparisonResult(
+            baseline=_make_pipeline_result(
+                "doc_a",
+                ExecutionMode.BASELINE,
+                _make_doc(merchant="Wrong A", total=100.0),
+                warnings=["Arithmetic mismatch: example"],
+            ),
+            improved=_make_pipeline_result(
+                "doc_a",
+                ExecutionMode.IMPROVED,
+                _make_doc(merchant="Store A", total=100.0),
+            ),
+            conflicts=_make_conflict_report("doc_a", 1),
+            baseline_confidence=_make_doc_confidence(
+                scores={"merchant": 0.90},
+                arithmetic_agrees=True,
+            ),
+            improved_confidence=_make_doc_confidence(arithmetic_agrees=True),
+        ),
+        "doc_b": PipelineComparisonResult(
+            baseline=_make_pipeline_result(
+                "doc_b",
+                ExecutionMode.BASELINE,
+                _make_doc(merchant="Store B", total=200.0),
+            ),
+            improved=_make_pipeline_result(
+                "doc_b",
+                ExecutionMode.IMPROVED,
+                _make_doc(merchant="Store B", total=200.0),
+            ),
+            conflicts=_make_conflict_report("doc_b", 0),
+            baseline_confidence=_make_doc_confidence(arithmetic_agrees=True),
+            improved_confidence=_make_doc_confidence(arithmetic_agrees=True),
+        ),
+    }
+    fake_pipeline = _FakeCompareBatchPipeline(comparisons)
+    monkeypatch.setattr("veridoc.pipeline.VeriDocPipeline", lambda: fake_pipeline)
+
+    exit_code = evaluation_main(
+        ["--raw-dir", str(raw_dir), "--ground-truth-dir", str(gt_dir), "--output-dir", str(out_dir)]
+    )
+    out = capsys.readouterr().out
+
+    assert exit_code == 0
+    assert "Evaluated 2 document(s)." in out
+    assert len(fake_pipeline.calls) == 2
+    assert len({call[0] for call in fake_pipeline.calls}) == 1
+
+    base_loaded = EvaluationReport.model_validate_json(
+        (out_dir / "evaluation_baseline.json").read_text(encoding="utf-8")
+    )
+    imp_loaded = EvaluationReport.model_validate_json(
+        (out_dir / "evaluation_improved.json").read_text(encoding="utf-8")
+    )
+    comp_loaded = ComparisonReport.model_validate_json(
+        (out_dir / "comparison_report.json").read_text(encoding="utf-8")
+    )
+    rel_loaded = ReliabilityReport.model_validate_json(
+        (out_dir / "reliability_report.json").read_text(encoding="utf-8")
+    )
+    df = pd.read_csv(out_dir / "field_summary.csv")
+
+    assert set(base_loaded.model_dump().keys()) == {
+        "mode",
+        "total_documents",
+        "exact_match_count",
+        "exact_match_accuracy",
+        "missing_field_rate",
+        "field_metrics",
+        "per_document",
+    }
+    assert set(imp_loaded.model_dump().keys()) == set(base_loaded.model_dump().keys())
+    assert set(comp_loaded.model_dump().keys()) == {
+        "baseline",
+        "improved",
+        "exact_match_delta",
+        "field_accuracy_deltas",
+        "generated_at",
+    }
+    assert list(df["field_name"]) == [*EVALUATED_FIELDS, "exact_match"]
+    assert rel_loaded.baseline.validation_failure_count == 1
+    assert rel_loaded.baseline.high_confidence_error_count == 1
+    assert rel_loaded.improved.validation_failure_count == 0
+    assert rel_loaded.conflict_detection.conflict_detection_count == 1
+    assert rel_loaded.conflict_detection.affected_documents == ["doc_a"]
+
+
+def test_cli_compare_pipeline_failure_writes_no_reports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_dir, gt_dir, out_dir, _ = _setup_batch_dirs(tmp_path)
+    ok_comp = PipelineComparisonResult(
+        baseline=_make_pipeline_result("doc_a", ExecutionMode.BASELINE, _make_doc()),
+        improved=_make_pipeline_result("doc_a", ExecutionMode.IMPROVED, _make_doc()),
+        conflicts=_make_conflict_report("doc_a", 0),
+        baseline_confidence=_make_doc_confidence(),
+        improved_confidence=_make_doc_confidence(),
+    )
+    failing_pipeline = _FakeCompareBatchPipeline(
+        {"doc_a": ok_comp},
+        fail_on_stem="doc_b",
+        exc=RuntimeError("boom on second doc"),
+    )
+    monkeypatch.setattr("veridoc.pipeline.VeriDocPipeline", lambda: failing_pipeline)
+    code_1 = evaluation_main(
+        ["--raw-dir", str(raw_dir), "--ground-truth-dir", str(gt_dir), "--output-dir", str(out_dir)]
+    )
+    assert code_1 == 1
+    assert not out_dir.exists()
+
+    bad_comp = PipelineComparisonResult(
+        baseline=_make_pipeline_result("doc_a", ExecutionMode.BASELINE, _make_doc()),
+        improved=_make_pipeline_result("doc_a", ExecutionMode.IMPROVED, _make_doc()),
+        conflicts=_make_conflict_report("doc_a", 0),
+        baseline_confidence=None,
+        improved_confidence=_make_doc_confidence(),
+    )
+    bad_conf_pipeline = _FakeCompareBatchPipeline({"doc_a": bad_comp, "doc_b": ok_comp})
+    monkeypatch.setattr("veridoc.pipeline.VeriDocPipeline", lambda: bad_conf_pipeline)
+    code_2 = evaluation_main(
+        ["--raw-dir", str(raw_dir), "--ground-truth-dir", str(gt_dir), "--output-dir", str(out_dir)]
+    )
+    assert code_2 == 1
+    assert not out_dir.exists()

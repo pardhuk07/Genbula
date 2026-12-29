@@ -865,6 +865,9 @@ def run_batch_evaluation(
 
     Validates all ground-truth files before running OCR and only writes output
     files after every sample finishes in both Baseline and Improved modes.
+    When ``pipeline`` implements ``compare()`` (as ``VeriDocPipeline`` does),
+    also computes and exports ``reliability_report.json`` without altering the
+    existing report schemas or files.
 
     Args:
         raw_dir: Root directory containing raw sample files.
@@ -887,19 +890,34 @@ def run_batch_evaluation(
 
     baseline_preds: dict[str, ExtractedDocument] = {}
     improved_preds: dict[str, ExtractedDocument] = {}
+    comparisons: dict[str, PipelineComparisonResult] = {}
+    compare_fn = getattr(active_pipeline, "compare", None)
+    use_compare = callable(compare_fn)
 
     for sample_path in sample_paths:
         doc_id = sample_path.stem
-        base_res = active_pipeline.run(sample_path, mode=ExecutionMode.BASELINE)
-        imp_res = active_pipeline.run(sample_path, mode=ExecutionMode.IMPROVED)
-        baseline_preds[doc_id] = base_res.extracted
-        improved_preds[doc_id] = imp_res.extracted
+        if use_compare:
+            comp: PipelineComparisonResult = compare_fn(sample_path)
+            comparisons[doc_id] = comp
+            baseline_preds[doc_id] = comp.baseline.extracted
+            improved_preds[doc_id] = comp.improved.extracted
+        else:
+            base_res = active_pipeline.run(sample_path, mode=ExecutionMode.BASELINE)
+            imp_res = active_pipeline.run(sample_path, mode=ExecutionMode.IMPROVED)
+            baseline_preds[doc_id] = base_res.extracted
+            improved_preds[doc_id] = imp_res.extracted
 
     baseline_report = evaluate_mode(baseline_preds, ground_truth, ExecutionMode.BASELINE)
     improved_report = evaluate_mode(improved_preds, ground_truth, ExecutionMode.IMPROVED)
     comparison = compare_modes(baseline_report, improved_report)
 
+    reliability_report: Optional[ReliabilityReport] = None
+    if use_compare:
+        reliability_report = evaluate_reliability(comparisons, ground_truth)
+
     export_all_reports(comparison, output_dir)
+    if reliability_report is not None:
+        export_reliability_report(reliability_report, output_dir)
     return comparison
 
 
