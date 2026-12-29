@@ -56,6 +56,7 @@ EVALUATED_FIELDS: tuple[str, ...] = (
     "total",
 )
 NUMERIC_TOLERANCE: float = 0.01
+NUMERIC_EPSILON: float = 1e-9
 ITEMS_COMPARISON_RULE: str = "sorted_by_normalized_name"
 DEFAULT_RAW_DIR: Path = Path("data") / "raw"
 DEFAULT_GROUND_TRUTH_DIR: Path = Path("data") / "ground_truth"
@@ -82,7 +83,7 @@ def _values_match_number(pred: Optional[float], gt: Optional[float]) -> bool:
         return True
     if pred is None or gt is None:
         return False
-    return abs(pred - gt) <= NUMERIC_TOLERANCE
+    return abs(pred - gt) <= NUMERIC_TOLERANCE + NUMERIC_EPSILON
 
 
 def _item_sort_key(item: LineItem) -> tuple[str, bool, float, bool, float]:

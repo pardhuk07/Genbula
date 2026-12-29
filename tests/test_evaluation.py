@@ -104,6 +104,19 @@ def test_numeric_tolerance_boundary() -> None:
     assert report_fail.field_metrics["total"].correct == 1
 
 
+def test_numeric_tolerance_exact_cent_ieee754_boundary() -> None:
+    # abs(100.01 - 100.00) is 0.010000000000005116 in IEEE-754 binary float.
+    gt = {"doc_1": _make_doc(subtotal=100.00, tax=100.00, total=100.00)}
+    pred = {"doc_1": _make_doc(subtotal=100.01, tax=100.011, total=99.99)}
+
+    report = evaluate_mode(pred, gt, ExecutionMode.IMPROVED)
+
+    assert report.field_metrics["subtotal"].correct == 1
+    assert report.field_metrics["total"].correct == 1
+    assert report.field_metrics["tax"].correct == 0
+    assert report.exact_match_accuracy == 0.0
+
+
 def test_items_sorted_order_and_duplicate_names() -> None:
     gt = {
         "doc_1": _make_doc(
