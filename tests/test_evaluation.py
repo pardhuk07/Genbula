@@ -982,6 +982,24 @@ def test_cli_compare_pipeline_exports_reliability_and_keeps_reports_unchanged(
     assert rel_loaded.conflict_detection.conflict_detection_count == 1
     assert rel_loaded.conflict_detection.affected_documents == ["doc_a"]
 
+    from veridoc.evaluation import PerDocumentDiagnosticsReport
+
+    diag_path = out_dir / "per_document_diagnostics.json"
+    assert diag_path.exists()
+    diag_loaded = PerDocumentDiagnosticsReport.model_validate_json(
+        diag_path.read_text(encoding="utf-8")
+    )
+    assert diag_loaded.total_documents == 2
+    doc_a_diag = next(d for d in diag_loaded.documents if d.document_id == "doc_a")
+    assert doc_a_diag.baseline.extracted.merchant == "Wrong A"
+    assert doc_a_diag.improved.extracted.merchant == "Store A"
+    assert doc_a_diag.baseline.field_matches["merchant"] is False
+    assert doc_a_diag.improved.field_matches["merchant"] is True
+    assert doc_a_diag.baseline.preprocessing_applied == []
+    assert doc_a_diag.improved.preprocessing_applied == ["grayscale"]
+    assert doc_a_diag.baseline.warnings == ["Arithmetic mismatch: example"]
+    assert doc_a_diag.baseline.confidence_scores["merchant"] == 0.90
+
 
 def test_cli_compare_pipeline_failure_writes_no_reports(
     tmp_path: Path,

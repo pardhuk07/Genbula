@@ -75,6 +75,46 @@ _NON_MERCHANT_RE = re.compile(
     r"sub[\s\-]*total|total|qty|quantity|items?|amount|balance|discount)\b|@)",
     re.IGNORECASE,
 )
+_REPEATED_PUNCT_RE = re.compile(r"[.,;:!?]{2,}")
+_TRAILING_STRAY_PUNCT_RE = re.compile(r"[!?;:'\"]$")
+_INTERNAL_DOT_ARTIFACT_RE = re.compile(r"[A-Za-z]{2,}\.[A-Za-z]{2,}")
+_ALLOWED_TRAILING_DOT_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "co", "inc", "ltd", "llc", "corp", "pvt", "llp", "jr", "sr",
+        "bros", "dept", "mfg", "assoc", "intl", "st", "dr", "mr", "mrs",
+        "no", "oz", "lb", "lbs", "pk", "pcs", "pc", "ea", "kg", "gm", "ml",
+    }
+)
+_ITEM_HEADER_NOISE_RE = re.compile(
+    r"\b(?:item\s+description|description|particulars|subtotal|grand\s+total|"
+    r"vat\s*\d+%?|gst\s*\d+%?|tax\s*\d+%?)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_suspicious_ocr_punctuation(text: str) -> bool:
+    """Return True if text shows OCR speckle/punctuation artifacts.
+
+    Allows legitimate business/unit abbreviations ending with a single dot
+    (e.g., ``Co.``, ``Ltd.``, ``oz.``) and internal numeric decimals (``1.5L``),
+    while flagging repeated punctuation (``..``), trailing stray symbols
+    (``!``, ``;``, stray ``.``), and dots glued inside words (``Greek.Yogurt``).
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    if _REPEATED_PUNCT_RE.search(cleaned):
+        return True
+    if _TRAILING_STRAY_PUNCT_RE.search(cleaned):
+        return True
+    if _INTERNAL_DOT_ARTIFACT_RE.search(cleaned):
+        return True
+    if cleaned.endswith("."):
+        stem = cleaned[:-1].rstrip()
+        last_word = stem.split()[-1].lower() if stem.split() else ""
+        if last_word not in _ALLOWED_TRAILING_DOT_SUFFIXES:
+            return True
+    return False
 
 _INVOICE_NUMBER_FORMAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-/_]{1,31}$")
 _INVOICE_LABEL_RE = re.compile(
@@ -797,15 +837,20 @@ def _score_merchant(
 
     reasons: list[str] = []
     cleaned = value.strip()
+    has_punct_artifact = _has_suspicious_ocr_punctuation(cleaned)
     format_ok = (
         2 <= len(cleaned) <= 80
         and sum(ch.isalpha() for ch in cleaned) >= 2
         and not _BOILERPLATE_MERCHANT_RE.match(cleaned)
         and not _NON_MERCHANT_RE.search(cleaned)
+        and not has_punct_artifact
     )
     format_score = 1.0 if format_ok else 0.0
     if not format_ok:
         _add_reason(reasons, "format_mismatch")
+    if has_punct_artifact:
+        _add_reason(reasons, "ocr_punctuation_artifact")
+    _add_reason(reasons, "no_arithmetic_check")
 
     matched, coverage = _match_text_tokens(cleaned, indexed_tokens, prefer_top=True)
     ocr_conf: Optional[float] = None
@@ -858,6 +903,7 @@ def _score_invoice_number(
     format_score = 1.0 if format_ok else 0.0
     if not format_ok:
         _add_reason(reasons, "format_mismatch")
+    _add_reason(reasons, "no_arithmetic_check")
 
     matched = _match_invoice_number_tokens(cleaned, indexed_tokens, median_height)
     ocr_conf: Optional[float] = None
@@ -924,6 +970,7 @@ def _score_date(
 
     if not format_ok:
         _add_reason(reasons, "format_mismatch")
+    _add_reason(reasons, "no_arithmetic_check")
 
     matched = _match_date_tokens(parsed_iso, cleaned, indexed_tokens, median_height)
     ocr_conf: Optional[float] = None
@@ -1061,6 +1108,10 @@ def _is_valid_item_format(item: LineItem) -> bool:
     name = item.name.strip()
     if len(name) < 2 or sum(ch.isalpha() for ch in name) < 2:
         return False
+    if _has_suspicious_ocr_punctuation(name):
+        return False
+    if _ITEM_HEADER_NOISE_RE.search(name):
+        return False
     if item.quantity is not None and (
         not math.isfinite(item.quantity) or item.quantity <= 0 or item.quantity > 999
     ):
@@ -1086,6 +1137,10 @@ def _score_items(
     format_ok = valid_count == len(items)
     if not format_ok:
         _add_reason(reasons, "format_mismatch")
+        if any(_has_suspicious_ocr_punctuation(item.name) for item in items):
+            _add_reason(reasons, "ocr_punctuation_artifact")
+        if any(_ITEM_HEADER_NOISE_RE.search(item.name) for item in items):
+            _add_reason(reasons, "table_header_noise")
 
     all_matched: list[_IndexedToken] = []
     per_item_confs: list[float] = []

@@ -448,3 +448,83 @@ def test_footer_equations_without_note_prefix_ignored_for_summary_fields() -> No
     assert res_real.fields["subtotal"].signals.matched_token_texts == ["Subtotal: ₹1,100.00"]
     assert res_real.fields["tax"].signals.matched_token_texts == ["Tax (8%) $8.00"]
     assert res_real.fields["total"].signals.matched_token_texts == ["Total: €52.00"]
+
+
+def test_merchant_punctuation_artifacts_and_no_arithmetic_check_signal() -> None:
+    for bad_merchant in ("Redwood Office Essentials.", "Pinewood Hardware Co.."):
+        doc = ExtractedDocument(merchant=bad_merchant)
+        ocr = OCRResult(page_number=1, raw_text=bad_merchant, tokens=[_tok(bad_merchant, 0.99)])
+        res = score_document_confidence(doc, ocr_results=ocr)
+        m = res.fields["merchant"]
+        assert m.signals.format_match is False
+        assert m.score < 0.80
+        assert "format_mismatch" in m.signals.reasons
+        assert "ocr_punctuation_artifact" in m.signals.reasons
+        assert "no_arithmetic_check" in m.signals.reasons
+
+    # Legitimate business abbreviation ending with a single dot remains valid.
+    valid_doc = ExtractedDocument(
+        merchant="Pinewood Hardware Co.",
+        invoice_number="PW-618",
+        date="2026-12-01",
+    )
+    valid_ocr = OCRResult(
+        page_number=1,
+        raw_text="",
+        tokens=[
+            _tok("Pinewood Hardware Co.", 0.96, y=10.0),
+            _tok("Invoice: PW-618", 0.95, y=30.0),
+            _tok("Date: 2026-12-01", 0.95, y=50.0),
+        ],
+    )
+    valid_res = score_document_confidence(valid_doc, ocr_results=valid_ocr)
+    assert valid_res.fields["merchant"].signals.format_match is True
+    for name in ("merchant", "invoice_number", "date"):
+        assert "no_arithmetic_check" in valid_res.fields[name].signals.reasons
+
+
+def test_item_ocr_artifacts_and_table_header_noise_penalized() -> None:
+    bad_doc = ExtractedDocument(
+        items=[
+            LineItem(name="Greek.Yogurt Cup", quantity=1.0, price=6.2),
+            LineItem(name="Ceramic Food Bow!", quantity=1.0, price=12.0),
+            LineItem(name="Item Description 3", quantity=1.0, price=180.0),
+        ],
+        subtotal=198.2,
+    )
+    bad_ocr = OCRResult(
+        page_number=1,
+        raw_text="",
+        tokens=[
+            _tok("Greek.Yogurt Cup 6.20", 0.99, y=10.0),
+            _tok("Ceramic Food Bow! 12.00", 0.99, y=30.0),
+            _tok("Item Description 3 180.00", 0.99, y=50.0),
+        ],
+    )
+    bad_res = score_document_confidence(bad_doc, ocr_results=bad_ocr)
+    items_fc = bad_res.fields["items"]
+    assert items_fc.signals.format_match is False
+    assert items_fc.signals.format_score == 0.0
+    assert items_fc.score < 0.80
+    assert "format_mismatch" in items_fc.signals.reasons
+    assert "ocr_punctuation_artifact" in items_fc.signals.reasons
+    assert "table_header_noise" in items_fc.signals.reasons
+
+    # Legitimate numeric decimal and unit abbreviation stay valid.
+    good_doc = ExtractedDocument(
+        items=[
+            LineItem(name="Whole Milk 1.5L", quantity=1.0, price=5.0),
+            LineItem(name="Basmati Rice 5 lb.", quantity=1.0, price=10.0),
+        ],
+        subtotal=15.0,
+    )
+    good_ocr = OCRResult(
+        page_number=1,
+        raw_text="",
+        tokens=[
+            _tok("Whole Milk 1.5L 5.00", 0.96, y=10.0),
+            _tok("Basmati Rice 5 lb. 10.00", 0.96, y=30.0),
+        ],
+    )
+    good_res = score_document_confidence(good_doc, ocr_results=good_ocr)
+    assert good_res.fields["items"].signals.format_match is True

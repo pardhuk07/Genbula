@@ -141,6 +141,37 @@ class ReliabilityReport(BaseModel):
     threshold_note: str = Field(default=HIGH_CONFIDENCE_THRESHOLD_NOTE)
 
 
+class PerDocumentModeDiagnostic(BaseModel):
+    """Per-document extraction and signal snapshot for failure triage."""
+
+    extracted: ExtractedDocument
+    field_matches: dict[str, bool] = Field(default_factory=dict)
+    missing_fields: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    preprocessing_applied: list[str] = Field(default_factory=list)
+    ocr_mean_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    confidence_scores: dict[str, float] = Field(default_factory=dict)
+    confidence_reasons: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class PerDocumentDiagnostic(BaseModel):
+    """Paired Baseline/Improved diagnostic record for one evaluated document."""
+
+    document_id: str
+    ground_truth: ExtractedDocument
+    conflict_fields: list[str] = Field(default_factory=list)
+    baseline: PerDocumentModeDiagnostic
+    improved: PerDocumentModeDiagnostic
+
+
+class PerDocumentDiagnosticsReport(BaseModel):
+    """Companion per-document diagnostic export for root-cause analysis."""
+
+    generated_at: str
+    total_documents: int = Field(..., ge=0)
+    documents: list[PerDocumentDiagnostic] = Field(default_factory=list)
+
+
 def _normalize_string(value: str) -> str:
     """Trim whitespace, collapse internal spaces, and lowercase a string."""
     return " ".join(value.split()).lower()
@@ -586,6 +617,94 @@ def export_reliability_report(
     return out_path
 
 
+def _build_mode_diagnostic(
+    result: PipelineResult,
+    gt_doc: ExtractedDocument,
+    doc_conf: Optional[DocumentConfidence],
+) -> PerDocumentModeDiagnostic:
+    """Build per-mode diagnostic snapshot without altering extracted values."""
+    field_matches: dict[str, bool] = {}
+    missing_fields: list[str] = []
+    for field_name in EVALUATED_FIELDS:
+        is_match, _, is_missing = _score_field(field_name, result.extracted, gt_doc)
+        field_matches[field_name] = is_match
+        if is_missing:
+            missing_fields.append(field_name)
+
+    confidence_scores = (
+        {name: fc.score for name, fc in doc_conf.fields.items()}
+        if doc_conf is not None
+        else {}
+    )
+    confidence_reasons = (
+        {name: list(fc.signals.reasons) for name, fc in doc_conf.fields.items()}
+        if doc_conf is not None
+        else {}
+    )
+    return PerDocumentModeDiagnostic(
+        extracted=result.extracted,
+        field_matches=field_matches,
+        missing_fields=missing_fields,
+        warnings=list(result.warnings),
+        preprocessing_applied=list(result.preprocessing_applied),
+        ocr_mean_confidence=result.ocr_mean_confidence,
+        confidence_scores=confidence_scores,
+        confidence_reasons=confidence_reasons,
+    )
+
+
+def build_per_document_diagnostics(
+    comparisons: Mapping[str, PipelineComparisonResult],
+    ground_truth: Mapping[str, ExtractedDocument],
+) -> PerDocumentDiagnosticsReport:
+    """Build companion per-document diagnostics from ``compare()`` outputs."""
+    gt_ids = set(ground_truth.keys())
+    _check_matching_doc_ids(gt_ids, set(comparisons.keys()), "comparison result(s)")
+
+    documents: list[PerDocumentDiagnostic] = []
+    for doc_id in sorted(gt_ids):
+        comp = comparisons[doc_id]
+        gt_doc = ground_truth[doc_id]
+        conflict_fields = [
+            fc.field_name for fc in comp.conflicts.fields if fc.conflict_detected
+        ]
+        documents.append(
+            PerDocumentDiagnostic(
+                document_id=doc_id,
+                ground_truth=gt_doc,
+                conflict_fields=conflict_fields,
+                baseline=_build_mode_diagnostic(
+                    comp.baseline,
+                    gt_doc,
+                    comp.baseline_confidence,
+                ),
+                improved=_build_mode_diagnostic(
+                    comp.improved,
+                    gt_doc,
+                    comp.improved_confidence,
+                ),
+            )
+        )
+
+    return PerDocumentDiagnosticsReport(
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        total_documents=len(documents),
+        documents=documents,
+    )
+
+
+def export_per_document_diagnostics(
+    report: PerDocumentDiagnosticsReport,
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
+) -> Path:
+    """Write companion ``per_document_diagnostics.json`` for failure triage."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / "per_document_diagnostics.json"
+    out_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    logger.info("Exported per-document diagnostics to %s", out_path)
+    return out_path
+
+
 def compare_modes(
     baseline: EvaluationReport,
     improved: EvaluationReport,
@@ -912,12 +1031,16 @@ def run_batch_evaluation(
     comparison = compare_modes(baseline_report, improved_report)
 
     reliability_report: Optional[ReliabilityReport] = None
+    diagnostics_report: Optional[PerDocumentDiagnosticsReport] = None
     if use_compare:
         reliability_report = evaluate_reliability(comparisons, ground_truth)
+        diagnostics_report = build_per_document_diagnostics(comparisons, ground_truth)
 
     export_all_reports(comparison, output_dir)
     if reliability_report is not None:
         export_reliability_report(reliability_report, output_dir)
+    if diagnostics_report is not None:
+        export_per_document_diagnostics(diagnostics_report, output_dir)
     return comparison
 
 

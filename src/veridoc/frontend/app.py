@@ -23,7 +23,7 @@ from pydantic import ValidationError
 
 from veridoc.confidence import DocumentConfidence
 from veridoc.conflict_detection import FieldConflict
-from veridoc.evaluation import build_field_summary_dataframe
+from veridoc.evaluation import ReliabilityReport, build_field_summary_dataframe
 from veridoc.ingestion import SUPPORTED_EXTENSIONS
 from veridoc.pipeline import PipelineComparisonResult, VeriDocPipeline
 from veridoc.schemas import ComparisonReport, PipelineResult
@@ -31,6 +31,7 @@ from veridoc.schemas import ComparisonReport, PipelineResult
 logger = logging.getLogger(__name__)
 
 LATEST_COMPARISON_PATH: Path = Path("data") / "outputs" / "comparison_report.json"
+LATEST_RELIABILITY_PATH: Path = Path("data") / "outputs" / "reliability_report.json"
 
 _INLINE_MIME_TYPES: dict[str, str] = {
     ".png": "image/png",
@@ -51,6 +52,9 @@ def _build_image_data_uri(filename: str, file_bytes: bytes) -> str:
     'http.response.body'``. Passing a ``data:`` URI bypasses ``/media/*``
     without modifying ``requirements.txt`` (FastAPI requires Starlette >=1.6).
     """
+    if not file_bytes:
+        raise UnidentifiedImageError("Uploaded image is empty.")
+
     suffix = Path(filename).suffix.lower()
     mime_type = _INLINE_MIME_TYPES.get(suffix)
     encoded_bytes = file_bytes
@@ -62,6 +66,10 @@ def _build_image_data_uri(filename: str, file_bytes: bytes) -> str:
             img.save(buf, format="PNG")
             encoded_bytes = buf.getvalue()
         mime_type = "image/png"
+    else:
+        # Verify inline image headers so empty/corrupt PNG/JPEG/WEBP fail visibly.
+        with Image.open(io.BytesIO(file_bytes)) as img:
+            img.verify()
 
     b64 = base64.b64encode(encoded_bytes).decode("ascii")
     return f"data:{mime_type};base64,{b64}"
@@ -90,6 +98,25 @@ def load_latest_comparison(
     except (OSError, ValidationError):
         logger.exception("Failed to read or validate evaluation report at '%s'", report_path)
         return None, "Saved evaluation report could not be loaded. Check server logs."
+
+
+def load_latest_reliability(
+    report_path: Path = LATEST_RELIABILITY_PATH,
+) -> tuple[Optional[ReliabilityReport], Optional[str]]:
+    """Load the latest saved ReliabilityReport JSON if available.
+
+    Returns:
+        Tuple of ``(report, error_message)``. When no file exists yet,
+        returns ``(None, None)``.
+    """
+    if not report_path.exists():
+        return None, None
+    try:
+        raw_json = report_path.read_text(encoding="utf-8")
+        return ReliabilityReport.model_validate_json(raw_json), None
+    except (OSError, ValidationError):
+        logger.exception("Failed to read or validate reliability report at '%s'", report_path)
+        return None, "Saved reliability report could not be loaded. Check server logs."
 
 
 _SCALAR_FIELDS: tuple[str, ...] = (
@@ -403,7 +430,64 @@ def _render_conflicts_section(comparison: PipelineComparisonResult) -> None:
         _render_conflict_card(field_conflict)
 
 
-def _render_evaluation_section(report_path: Path = LATEST_COMPARISON_PATH) -> None:
+def _render_reliability_summary(
+    reliability_path: Path = LATEST_RELIABILITY_PATH,
+) -> None:
+    """Render saved reliability metrics alongside the evaluation summary."""
+    st.subheader("Reliability Metrics")
+    rel_report, rel_error = load_latest_reliability(reliability_path)
+    if rel_error is not None:
+        st.warning(rel_error)
+        return
+    if rel_report is None:
+        st.info(
+            "No reliability report found yet at `data/outputs/reliability_report.json`. "
+            "Run `python -m veridoc.evaluation` to generate it."
+        )
+        return
+
+    threshold = rel_report.high_confidence_threshold
+    r1, r2, r3 = st.columns(3)
+    r1.metric(
+        "Validation Failures (Base -> Imp)",
+        f"{rel_report.baseline.validation_failure_count} -> "
+        f"{rel_report.improved.validation_failure_count}",
+    )
+    r2.metric(
+        f"High-Conf. Errors >= {threshold:.2f} (Base -> Imp)",
+        f"{rel_report.baseline.high_confidence_error_count} -> "
+        f"{rel_report.improved.high_confidence_error_count}",
+    )
+    r3.metric(
+        "Conflicts (Affected Docs)",
+        f"{rel_report.conflict_detection.conflict_detection_count} "
+        f"({rel_report.conflict_detection.documents_affected_count})",
+    )
+    st.caption(rel_report.threshold_note)
+
+    hce_rows: list[dict[str, Any]] = []
+    for mode_label, metrics in (
+        ("baseline", rel_report.baseline),
+        ("improved", rel_report.improved),
+    ):
+        for err in metrics.high_confidence_errors:
+            hce_rows.append(
+                {
+                    "mode": mode_label,
+                    "document_id": err.document_id,
+                    "field_name": err.field_name,
+                    "score": f"{err.score:.4f}",
+                }
+            )
+    if hce_rows:
+        with st.expander(f"High-Confidence Errors ({len(hce_rows)} total)"):
+            st.dataframe(pd.DataFrame(hce_rows), hide_index=True, use_container_width=True)
+
+
+def _render_evaluation_section(
+    report_path: Path = LATEST_COMPARISON_PATH,
+    reliability_path: Path = LATEST_RELIABILITY_PATH,
+) -> None:
     """Display the latest saved Baseline vs. Improved evaluation summary."""
     st.header("Latest Evaluation Summary")
     report, error = load_latest_comparison(report_path)
@@ -443,6 +527,7 @@ def _render_evaluation_section(report_path: Path = LATEST_COMPARISON_PATH) -> No
     )
     st.bar_chart(chart_df)
     st.caption(f"Report generated at: {report.generated_at}")
+    _render_reliability_summary(reliability_path)
 
 
 def main() -> None:
@@ -464,7 +549,9 @@ def main() -> None:
     if uploaded is not None:
         file_bytes = uploaded.getvalue()
         suffix = Path(uploaded.name).suffix.lower()
-        if suffix == ".pdf":
+        if not file_bytes:
+            st.error("Uploaded file is empty.")
+        elif suffix == ".pdf":
             st.caption(f"PDF uploaded: `{uploaded.name}` ({len(file_bytes):,} bytes)")
         else:
             try:
