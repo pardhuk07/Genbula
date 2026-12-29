@@ -1,0 +1,25 @@
+{
+  "merchant": "Meridian Craft Stationery",
+  "invoice_number": "MCS-2026-1002",
+  "date": "2026-12-16",
+  "items": [
+    {
+      "name": "Hardcover Sketchbook",
+      "quantity": 2.0,
+      "price": 460.0
+    },
+    {
+      "name": "Watercolor Paint Set",
+      "quantity": 1.0,
+      "price": 520.0
+    },
+    {
+      "name": "Fine Brush Trio",
+      "quantity": 1.0,
+      "price": 220.0
+    }
+  ],
+  "subtotal": 1100.0,
+  "tax": 55.0,
+  "total": 1155.0
+}

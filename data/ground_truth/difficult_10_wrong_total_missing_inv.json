@@ -1,0 +1,25 @@
+{
+  "merchant": "Northgate Electronics Parts",
+  "invoice_number": null,
+  "date": "2026-12-08",
+  "items": [
+    {
+      "name": "Solder Wire 50g",
+      "quantity": 1.0,
+      "price": 14.0
+    },
+    {
+      "name": "Breadboard Half",
+      "quantity": 2.0,
+      "price": 18.0
+    },
+    {
+      "name": "Jumper Wire Pack",
+      "quantity": 1.0,
+      "price": 8.0
+    }
+  ],
+  "subtotal": 40.0,
+  "tax": 8.0,
+  "total": 52.0
+}

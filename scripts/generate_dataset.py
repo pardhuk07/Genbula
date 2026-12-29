@@ -15,6 +15,7 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -672,6 +673,146 @@ def _build_samples() -> list[SampleSpec]:
             note="Low-ink printout sample.",
             degradation="difficult_low_ink",
             jpeg_quality=50,
+        ),
+        # --- DELIBERATE-FAILURE ADDITIONS (M3-11: 2 clean, 2 noisy, 2 difficult) ---
+        SampleSpec(
+            category="clean",
+            filename="clean_09_wrong_total.png",
+            layout="retail",
+            currency="$",
+            merchant="Oakridge Corner Market",
+            address="14 Oakridge Way, Westend",
+            phone="555-0148",
+            invoice_label="Invoice No:",
+            invoice_number="OCM-2026-0901",
+            date_str="2026-12-14",
+            items=[
+                SampleItem("Organic Pasta 500g", 2, 12.00),
+                SampleItem("Tomato Sauce Jar", 1, 6.50),
+                SampleItem("Cheddar Cheese Block", 1, 9.50),
+                SampleItem("Sparkling Apple Juice", 2, 17.00),
+            ],
+            subtotal=45.00,
+            tax=3.60,
+            tax_label="Tax (8%)",
+            total=58.60,
+            note="Deliberate wrong printed total sample (45.00 + 3.60 != 58.60).",
+        ),
+        SampleSpec(
+            category="clean",
+            filename="clean_10_item_subtotal_mismatch.png",
+            layout="corporate",
+            currency="\u20b9",
+            merchant="Meridian Craft Stationery",
+            address="88 Artisan Park, Central District",
+            phone="555-0169",
+            invoice_label="Invoice:",
+            invoice_number="MCS-2026-1002",
+            date_str="2026-12-16",
+            items=[
+                SampleItem("Hardcover Sketchbook", 2, 460.00),
+                SampleItem("Watercolor Paint Set", 1, 520.00),
+                SampleItem("Fine Brush Trio", 1, 220.00),
+            ],
+            subtotal=1100.00,
+            tax=55.00,
+            tax_label="Tax (5%)",
+            total=1155.00,
+            note="Deliberate item-to-subtotal mismatch (items sum 1200.00 != 1100.00).",
+        ),
+        SampleSpec(
+            category="noisy",
+            filename="noisy_09_missing_inv.png",
+            layout="thermal",
+            currency="\u20ac",
+            merchant="Metro Fresh Express",
+            address="22 Station Alley, Northport",
+            phone="555-0131",
+            invoice_label="Receipt No.",
+            invoice_number=None,
+            date_str="2026-11-21",
+            items=[
+                SampleItem("Whole Grain Bagel", 2, 5.40),
+                SampleItem("Greek Yogurt Cup", 2, 6.20),
+                SampleItem("Herbal Tea Box", 1, 4.80),
+            ],
+            subtotal=16.40,
+            tax=1.64,
+            tax_label="VAT (10%)",
+            total=18.04,
+            note="Invoice number omitted on printed slip.",
+            degradation="noisy_tilt_grain",
+        ),
+        SampleSpec(
+            category="noisy",
+            filename="noisy_10_blurred_date.jpg",
+            layout="retail",
+            currency="$",
+            merchant="Silverline Pet Supplies",
+            address="75 Willow Creek Rd, Greenfield",
+            phone="555-0154",
+            invoice_label="Invoice No:",
+            invoice_number="SPS-2026-1009",
+            date_str="2026-11-19",
+            items=[
+                SampleItem("Dry Kibble Bag 2kg", 1, 24.00),
+                SampleItem("Chew Rope Toy", 2, 14.00),
+                SampleItem("Ceramic Food Bowl", 1, 12.00),
+            ],
+            subtotal=50.00,
+            tax=4.00,
+            tax_label="Tax (8%)",
+            total=54.00,
+            note="Localized blur applied to printed date region.",
+            degradation="noisy_blurred_date",
+            jpeg_quality=46,
+        ),
+        SampleSpec(
+            category="difficult",
+            filename="difficult_09_cutoff_tax.png",
+            layout="retail",
+            currency="Rs.",
+            merchant="Redwood Office Essentials",
+            address="109 Civic Avenue, Eastside",
+            phone="555-0172",
+            invoice_label="Invoice No:",
+            invoice_number="ROE-2026-0912",
+            date_str="2026-10-28",
+            items=[
+                SampleItem("Sticky Index Tabs", 3, 180.00),
+                SampleItem("Desk Organizer Mesh", 1, 420.00),
+                SampleItem("Correction Tape Pack", 2, 160.00),
+            ],
+            subtotal=760.00,
+            tax=38.00,
+            tax_label="Tax (5%)",
+            total=798.00,
+            note="Tax amount cut off on right edge.",
+            degradation="difficult_cutoff_tax",
+        ),
+        SampleSpec(
+            category="difficult",
+            filename="difficult_10_wrong_total_missing_inv.jpg",
+            layout="pharmacy",
+            currency="\u20ac",
+            merchant="Northgate Electronics Parts",
+            address="34 Circuit Way, Tech Quarter",
+            phone="555-0189",
+            invoice_label="Ref:",
+            invoice_number=None,
+            date_str="2026-12-08",
+            items=[
+                SampleItem("Solder Wire 50g", 1, 14.00, sku="NE-101"),
+                SampleItem("Breadboard Half", 2, 18.00, sku="NE-204"),
+                SampleItem("Jumper Wire Pack", 1, 8.00, sku="NE-309"),
+            ],
+            subtotal=40.00,
+            tax=8.00,
+            tax_label="VAT (20%)",
+            total=52.00,
+            note="Missing invoice number and wrong printed total (40+8 != 52).",
+            degradation="difficult_low_ink",
+            jpeg_quality=48,
         ),
     ]
 
@@ -1440,6 +1581,22 @@ def _apply_degradation(pil_img: Image.Image, kind: Optional[str],
         img = _apply_gradient_shadow(img, "diag", 0.26)
         img = _rotate_with_border(img, 8.2, (224, 222, 216))
         img = _add_gaussian_noise(img, rng, 8.5)
+    elif kind == "noisy_blurred_date":
+        # Apply heavy localized blur strictly over the right-side Date field.
+        roi = img[184:230, 695:955]
+        img[184:230, 695:955] = cv2.GaussianBlur(roi, (29, 29), 11.0)
+        img = _rotate_with_border(img, -3.5, (236, 234, 228))
+        img = _apply_gradient_shadow(img, "diag", 0.16)
+        img = _add_gaussian_noise(img, rng, 6.0)
+    elif kind == "difficult_cutoff_tax":
+        # Occlude only the printed Tax amount on the right edge (leaving Subtotal & Total visible).
+        h, w = img.shape[:2]
+        tax_y1 = int(h * 0.698)
+        tax_y2 = int(h * 0.748)
+        img[tax_y1:tax_y2, int(w * 0.76):w] = (232, 230, 225)
+        img = _apply_gradient_shadow(img, "diag", 0.20)
+        img = _rotate_with_border(img, 5.2, (228, 226, 220))
+        img = _add_gaussian_noise(img, rng, 7.0)
     else:
         raise ValueError(f"Unknown degradation preset: {kind}")
 
@@ -1562,18 +1719,27 @@ def _save_scanned_pdf(pil_img: Image.Image, out_path: Path) -> None:
     doc.close()
 
 
-def generate_all(output_root: Path = RAW_DIR, seed: int = SEED) -> list[Path]:
-    """Generate all 24 fictional samples, refusing to overwrite existing files."""
+def generate_all(
+    output_root: Path = RAW_DIR,
+    seed: int = SEED,
+    only_new: bool = False,
+) -> list[Path]:
+    """Generate fictional samples, refusing to overwrite existing files by default.
+
+    When ``only_new=True``, existing files in ``data/raw/`` are left untouched
+    and only missing samples are written.
+    """
     samples = _build_samples()
     target_paths = [output_root / s.category / s.filename for s in samples]
 
-    existing = [p for p in target_paths if p.exists()]
-    if existing:
-        joined = "\n  - ".join(str(p) for p in existing)
-        raise FileExistsError(
-            "Refusing to overwrite existing file(s) in data/raw/:\n  - "
-            f"{joined}\nRemove or move them manually before regenerating."
-        )
+    if not only_new:
+        existing = [p for p in target_paths if p.exists()]
+        if existing:
+            joined = "\n  - ".join(str(p) for p in existing)
+            raise FileExistsError(
+                "Refusing to overwrite existing file(s) in data/raw/:\n  - "
+                f"{joined}\nRemove or move them manually before regenerating."
+            )
 
     for category in ("clean", "noisy", "difficult"):
         (output_root / category).mkdir(parents=True, exist_ok=True)
@@ -1582,6 +1748,9 @@ def generate_all(output_root: Path = RAW_DIR, seed: int = SEED) -> list[Path]:
     created: list[Path] = []
 
     for spec, out_path in zip(samples, target_paths):
+        if only_new and out_path.exists():
+            # Keep RNG progression deterministic if a new sample uses noise.
+            continue
         if spec.is_pdf and not spec.is_scanned_pdf:
             _save_vector_pdf(spec, out_path)
         else:
@@ -1600,8 +1769,15 @@ def generate_all(output_root: Path = RAW_DIR, seed: int = SEED) -> list[Path]:
 
 def main() -> None:
     """CLI entrypoint for dataset generation."""
-    created = generate_all()
-    print(f"Generated {len(created)} fictional samples under {RAW_DIR}")
+    parser = argparse.ArgumentParser(description="Generate VeriDoc fictional samples.")
+    parser.add_argument(
+        "--only-new",
+        action="store_true",
+        help="Skip existing files in data/raw/ and generate only missing samples.",
+    )
+    args = parser.parse_args()
+    created = generate_all(only_new=args.only_new)
+    print(f"Generated {len(created)} fictional sample(s) under {RAW_DIR}")
     for path in created:
         print(f"  - {path.relative_to(REPO_ROOT)}")
 

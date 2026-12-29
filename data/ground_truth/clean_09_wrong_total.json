@@ -1,0 +1,30 @@
+{
+  "merchant": "Oakridge Corner Market",
+  "invoice_number": "OCM-2026-0901",
+  "date": "2026-12-14",
+  "items": [
+    {
+      "name": "Organic Pasta 500g",
+      "quantity": 2.0,
+      "price": 12.0
+    },
+    {
+      "name": "Tomato Sauce Jar",
+      "quantity": 1.0,
+      "price": 6.5
+    },
+    {
+      "name": "Cheddar Cheese Block",
+      "quantity": 1.0,
+      "price": 9.5
+    },
+    {
+      "name": "Sparkling Apple Juice",
+      "quantity": 2.0,
+      "price": 17.0
+    }
+  ],
+  "subtotal": 45.0,
+  "tax": 3.6,
+  "total": 58.6
+}

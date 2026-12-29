@@ -61,6 +61,7 @@
 | M3-07 | P0 | Write unit tests for pipeline (mocked), evaluation & FastAPI endpoints | M3-03, M3-04, M3-05 | All tests pass offline using `pytest` and `TestClient` | `tests/test_pipeline.py`, `tests/test_evaluation.py`, `tests/test_api.py` | DONE |
 | M3-08 | P1 | Create CLI runner script for batch evaluation on dataset | M3-03, M3-04 | One command evaluates all 20+ samples in both modes and writes `data/outputs/comparison_report.json` | CLI entrypoint in `evaluation.py` | IN PROGRESS (CLI implemented & mock-tested; awaiting M3-02 & M1/M2 for real 20+ sample run) |
 | M3-09 | P1 | Implement conflict detection between Baseline & Improved `PipelineResult` | M3-03, M3-04 | Compares 7 fields + `items` with `evaluation.py` normalization, preserves OCR & page evidence and warnings, never chooses a value | `src/veridoc/conflict_detection.py`, `tests/test_conflict_detection.py` | IN PROGRESS (implemented with fake-based tests; awaiting review) |
+| M3-11 | P1 | Extend dataset with 6 deliberate-failure samples (`_09`/`_10`) & validated ground truth | M3-01, M3-02 | 2 clean, 2 noisy, 2 difficult covering wrong total, cut-off tax, blurred date, item-subtotal mismatch & missing invoice number; existing 24 untouched | 6 raw files + 6 JSONs + `scripts/generate_dataset.py` | DONE |
 
 ---
 
