@@ -71,8 +71,8 @@
 
 | ID | Priority | Task | Owner | Dependencies | Acceptance Criteria | Expected Deliverable | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| INT-01 | P0 | End-to-end smoke test (M1 → M2 → M3) on 3 sample docs | All | M1-06, M2-07, M3-03 | Both modes produce valid `PipelineResult` JSON without errors | Verified smoke-test output | TODO |
-| INT-02 | P0 | Full 20+ document Baseline vs. Improved evaluation run | All | M3-02, M3-08, INT-01 | Repeatable comparison report saved to `data/outputs/` | `comparison_report.json` + `field_summary.csv` | TODO |
+| INT-01 | P0 | End-to-end smoke test (M1 → M2 → M3) on 3 sample docs | All | M1-06, M2-07, M3-03 | Both modes produce valid `PipelineResult` JSON without errors | Verified smoke-test output | DONE (automated E2E PASS on `clean_01_freshmart.png`, `noisy_08_stationery.pdf`, `clean_09_wrong_total.png` across fairness, `/extract`, `/compare`, conflicts, confidence, validation, eval & `AppTest` — see `CHECKS.md`; independent human buddy sign-off & live Chrome check still pending) |
+| INT-02 | P0 | Full 20+ document Baseline vs. Improved evaluation run | All | M3-02, M3-08, INT-01 | Repeatable comparison report saved to `data/outputs/` | `comparison_report.json` + `field_summary.csv` | DONE (30-doc eval re-run & verified @ `2026-12-29T15:59:09.414660+00:00`: EM `6/30->6/30`, FM `151->150/210`, missing `18->24`, VF `16->11`, HCE `25->25`, conflicts `71/24`; outputs in `data/outputs/` & `docs/RESULTS.md`; human buddy sign-off pending) |
 | INT-03 | P1 | Tune preprocessing & Regex using evaluation failure analysis | M1, M2, M3 | INT-02 | Changes documented, re-evaluated on same frozen dataset | Updated accuracy report | TODO |
 | INT-04 | P1 | Rehearse Windows demo (FastAPI + Streamlit) end-to-end | All | M3-05, M3-06, INT-02 | Demo runs smoothly on target Windows machine with clear steps | Demo checklist verified | TODO |
 | INT-05 | P2 | Finalize documentation & submission summary | All | INT-02, INT-04 | `README.md`, `SPEC.md`, `BACKLOG.md` reflect final results & metrics | Up-to-date docs | TODO |

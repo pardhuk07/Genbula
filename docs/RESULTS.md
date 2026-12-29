@@ -1,7 +1,7 @@
 # VeriDoc Evaluation Results
 
 > **Source Reports:** `data/outputs/comparison_report.json`, `data/outputs/evaluation_baseline.json`, `data/outputs/evaluation_improved.json`, `data/outputs/field_summary.csv`, `data/outputs/reliability_report.json` (gitignored; not committed).  
-> **Generated At (UTC):** `2026-12-29T13:57:06.725311+00:00`  
+> **Generated At (UTC):** `2026-12-29T15:59:09.414660+00:00`  
 > **Dataset:** 30 documents (10 `clean`, 10 `noisy`, 10 `difficult`; includes the 6 M3-11 deliberate-failure samples).  
 > **Scoring Rules:** SPEC.md Section 9 (`items_comparison_rule`: `sorted_by_normalized_name`; numeric tolerance `0.01`; trimmed, collapsed-space, case-insensitive string matching).
 
