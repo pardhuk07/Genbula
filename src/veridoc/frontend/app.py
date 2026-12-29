@@ -14,17 +14,19 @@ import io
 import logging
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import pandas as pd
 import streamlit as st
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 
+from veridoc.confidence import DocumentConfidence
+from veridoc.conflict_detection import FieldConflict
 from veridoc.evaluation import build_field_summary_dataframe
 from veridoc.ingestion import SUPPORTED_EXTENSIONS
-from veridoc.pipeline import VeriDocPipeline
-from veridoc.schemas import ComparisonReport, ExecutionMode, PipelineResult
+from veridoc.pipeline import PipelineComparisonResult, VeriDocPipeline
+from veridoc.schemas import ComparisonReport, PipelineResult
 
 logger = logging.getLogger(__name__)
 
@@ -90,23 +92,57 @@ def load_latest_comparison(
         return None, "Saved evaluation report could not be loaded. Check server logs."
 
 
-def _run_both_modes(
+_SCALAR_FIELDS: tuple[str, ...] = (
+    "merchant",
+    "invoice_number",
+    "date",
+    "subtotal",
+    "tax",
+    "total",
+)
+
+
+def _run_comparison(
     filename: str,
     file_bytes: bytes,
     pipeline: VeriDocPipeline,
-) -> tuple[PipelineResult, PipelineResult]:
-    """Save upload to a temporary directory, run both modes, and clean up."""
+) -> PipelineComparisonResult:
+    """Save upload to a temporary directory, call compare() once, and clean up."""
     safe_name = Path(filename).name
     with tempfile.TemporaryDirectory(prefix="veridoc_ui_") as tmp_dir:
         tmp_path = Path(tmp_dir) / safe_name
         tmp_path.write_bytes(file_bytes)
-        baseline = pipeline.run(tmp_path, mode=ExecutionMode.BASELINE)
-        improved = pipeline.run(tmp_path, mode=ExecutionMode.IMPROVED)
-        return baseline, improved
+        return pipeline.compare(tmp_path)
 
 
-def _render_result_column(title: str, result: PipelineResult) -> None:
-    """Render extraction JSON and execution metadata inside one column."""
+def _format_value(value: Any) -> str:
+    """Format a scalar or line-item field value cleanly without fabricating data."""
+    if value is None:
+        return "null (missing)"
+    if isinstance(value, list):
+        if not value:
+            return "[] (no items)"
+        parts: list[str] = []
+        for entry in value:
+            if isinstance(entry, dict):
+                name = entry.get("name", "")
+                qty = entry.get("quantity")
+                price = entry.get("price")
+            else:
+                name = getattr(entry, "name", "")
+                qty = getattr(entry, "quantity", None)
+                price = getattr(entry, "price", None)
+            qty_str = "null" if qty is None else str(qty)
+            price_str = "null" if price is None else f"{price}"
+            parts.append(f"{name} (qty: {qty_str}, price: {price_str})")
+        return "; ".join(parts)
+    if isinstance(value, float):
+        return f"{value:.2f}"
+    return str(value)
+
+
+def _render_invoice_column(title: str, result: PipelineResult) -> None:
+    """Render all 7 extracted fields and line items for one mode."""
     st.subheader(title)
 
     conf_label = (
@@ -115,31 +151,256 @@ def _render_result_column(title: str, result: PipelineResult) -> None:
         else "N/A"
     )
     m1, m2, m3 = st.columns(3)
-    m1.metric("OCR Confidence", conf_label)
+    m1.metric("OCR Mean Confidence", conf_label)
     m2.metric("Time (ms)", f"{result.processing_time_ms:.1f}")
     m3.metric("Pages", str(result.page_count))
-
-    st.markdown("**Extracted JSON**")
-    st.json(result.extracted.model_dump())
-
-    st.markdown("**Missing Fields**")
-    if result.missing_fields:
-        st.write(", ".join(f"`{name}`" for name in result.missing_fields))
-    else:
-        st.write("None")
-
-    st.markdown("**Warnings**")
-    if result.warnings:
-        for warning in result.warnings:
-            st.warning(warning)
-    else:
-        st.write("None")
 
     st.markdown("**Preprocessing Steps Applied**")
     if result.preprocessing_applied:
         st.write(" -> ".join(f"`{step}`" for step in result.preprocessing_applied))
     else:
         st.write("None (raw input)")
+
+    doc = result.extracted
+    rows = [
+        {"field": name, "value": _format_value(getattr(doc, name))}
+        for name in _SCALAR_FIELDS
+    ]
+    rows.append({"field": "items", "value": f"{len(doc.items)} item(s)"})
+    st.markdown("**Extracted Fields (7/7)**")
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+    st.markdown("**Line Items**")
+    if doc.items:
+        item_rows = [
+            {
+                "name": item.name,
+                "quantity": item.quantity,
+                "price": item.price,
+            }
+            for item in doc.items
+        ]
+        st.dataframe(pd.DataFrame(item_rows), hide_index=True, use_container_width=True)
+    else:
+        st.write("No line items extracted (`[]`).")
+
+    with st.expander("Raw Extracted JSON"):
+        st.json(doc.model_dump())
+
+
+def _render_invoice_section(comparison: PipelineComparisonResult) -> None:
+    """Section 1: Invoice fields and line items for both modes."""
+    st.header("1. Invoice")
+    col_base, col_imp = st.columns(2)
+    with col_base:
+        _render_invoice_column("Baseline (No Preprocessing)", comparison.baseline)
+    with col_imp:
+        _render_invoice_column("Improved (OpenCV Preprocessing)", comparison.improved)
+
+
+def _render_confidence_column(
+    title: str,
+    doc_conf: Optional[DocumentConfidence],
+) -> None:
+    """Render per-field confidence scores and signals for one mode."""
+    st.subheader(title)
+    if doc_conf is None:
+        st.info("Confidence scores are unavailable for this run.")
+        return
+
+    arith_label = (
+        "Agrees"
+        if doc_conf.arithmetic_agrees is True
+        else ("Mismatch" if doc_conf.arithmetic_agrees is False else "Unavailable")
+    )
+    c1, c2 = st.columns(2)
+    c1.metric("Mean Field Score", f"{doc_conf.mean_score:.4f}")
+    c2.metric("Summary Arithmetic", arith_label)
+
+    rows: list[dict[str, Any]] = []
+    for field_name, fc in doc_conf.fields.items():
+        sig = fc.signals
+        rows.append(
+            {
+                "field": field_name,
+                "score": f"{fc.score:.4f}",
+                "present": sig.present,
+                "ocr_conf": (
+                    f"{sig.ocr_token_confidence:.4f}"
+                    if sig.ocr_token_confidence is not None
+                    else "N/A"
+                ),
+                "matched_tokens": sig.matched_token_count,
+                "token_texts": ", ".join(sig.matched_token_texts) or "—",
+                "format_ok": "N/A" if sig.format_match is None else str(sig.format_match),
+                "arithmetic": (
+                    "N/A" if sig.arithmetic_agrees is None else str(sig.arithmetic_agrees)
+                ),
+                "reasons": ", ".join(sig.reasons) or "—",
+                "warning": sig.validation_warning or "—",
+            }
+        )
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+
+def _render_confidence_section(comparison: PipelineComparisonResult) -> None:
+    """Section 2: Per-field confidence scores and measurable signals."""
+    st.header("2. Confidence")
+    st.info(
+        "A high confidence score does not prove correctness. Scores combine OCR token "
+        "confidence, format validity, and arithmetic agreement when available; fields "
+        "without an arithmetic check (such as `merchant` or `invoice_number`) can score "
+        "high even when the wrong text is extracted."
+    )
+    col_base, col_imp = st.columns(2)
+    with col_base:
+        _render_confidence_column(
+            "Baseline Confidence",
+            comparison.baseline_confidence,
+        )
+    with col_imp:
+        _render_confidence_column(
+            "Improved Confidence",
+            comparison.improved_confidence,
+        )
+
+
+def _collect_validation_failures(
+    result: PipelineResult,
+    doc_conf: Optional[DocumentConfidence],
+) -> list[tuple[str, str]]:
+    """Collect failed validation rules and plain-English explanations."""
+    failures: list[tuple[str, str]] = []
+    for warning in result.warnings:
+        if warning.startswith("Arithmetic mismatch:"):
+            explanation = (
+                "Extracted subtotal plus tax does not equal extracted total within tolerance; "
+                "values were kept unchanged for manual review."
+            )
+        elif "line item" in warning.lower():
+            explanation = "One or more line items triggered a schema or format warning."
+        else:
+            explanation = "Validation emitted a non-fatal warning for the extracted data."
+        failures.append((warning, explanation))
+
+    if doc_conf is not None:
+        has_arith_warning = any(w.startswith("Arithmetic mismatch:") for w in result.warnings)
+        if doc_conf.arithmetic_agrees is False and not has_arith_warning:
+            failures.append(
+                (
+                    "Summary arithmetic check failed",
+                    "Extracted subtotal + tax disagrees with extracted total.",
+                )
+            )
+        items_fc = doc_conf.fields.get("items")
+        if items_fc is not None and items_fc.signals.arithmetic_agrees is False:
+            failures.append(
+                (
+                    "Items sum arithmetic check failed",
+                    "Sum of extracted line-item prices disagrees with subtotal "
+                    "(or total minus tax).",
+                )
+            )
+
+    return failures
+
+
+def _render_validation_column(
+    title: str,
+    result: PipelineResult,
+    doc_conf: Optional[DocumentConfidence],
+) -> None:
+    """Render pass/fail status, failed rules, explanations, and missing fields."""
+    st.subheader(title)
+    failures = _collect_validation_failures(result, doc_conf)
+    if failures:
+        st.error(f"Status: FAIL ({len(failures)} failed rule(s))")
+        st.markdown("**Failed Rules & Explanations**")
+        for rule_msg, explanation in failures:
+            st.warning(f"**{rule_msg}** — {explanation}")
+    else:
+        st.success("Status: PASS (no validation rule failures)")
+        if doc_conf is not None and doc_conf.arithmetic_agrees is None:
+            st.caption(
+                "Note: Summary arithmetic check was unavailable because one or more "
+                "of subtotal, tax, or total is missing. Missing fields alone do not "
+                "count as validation rule failures."
+            )
+
+    st.markdown("**Missing Fields (shown separately from rule failures)**")
+    if result.missing_fields:
+        st.write(", ".join(f"`{name}`" for name in result.missing_fields))
+    else:
+        st.write("None")
+
+
+def _render_validation_section(comparison: PipelineComparisonResult) -> None:
+    """Section 3: Validation pass/fail, failed rules, and missing fields."""
+    st.header("3. Validation")
+    col_base, col_imp = st.columns(2)
+    with col_base:
+        _render_validation_column(
+            "Baseline Validation",
+            comparison.baseline,
+            comparison.baseline_confidence,
+        )
+    with col_imp:
+        _render_validation_column(
+            "Improved Validation",
+            comparison.improved,
+            comparison.improved_confidence,
+        )
+
+
+def _format_pages(page_numbers: list[int], page_count: int) -> str:
+    """Format 1-indexed evidence page numbers alongside total page count."""
+    if not page_numbers:
+        return f"unknown (of {page_count})"
+    joined = ", ".join(str(p) for p in page_numbers)
+    return f"page {joined} (of {page_count})"
+
+
+def _render_conflict_card(field_conflict: FieldConflict) -> None:
+    """Render one field comparison with OCR evidence and no winner selection."""
+    status = "CONFLICT" if field_conflict.conflict_detected else "AGREES"
+    header = f"`{field_conflict.field_name}` — {status}"
+    with st.expander(header, expanded=field_conflict.conflict_detected):
+        st.caption(field_conflict.explanation)
+        col_base, col_imp = st.columns(2)
+        with col_base:
+            st.markdown("**Baseline**")
+            st.write(f"Value: `{_format_value(field_conflict.baseline_value)}`")
+            base_ev = field_conflict.evidence.baseline
+            st.write(
+                f"Page: {_format_pages(base_ev.page_numbers, base_ev.page_count)} "
+                f"| Source: `{base_ev.matched_from}`"
+            )
+            st.text(base_ev.matched_text or "(no matching OCR text)")
+        with col_imp:
+            st.markdown("**Improved**")
+            st.write(f"Value: `{_format_value(field_conflict.improved_value)}`")
+            imp_ev = field_conflict.evidence.improved
+            st.write(
+                f"Page: {_format_pages(imp_ev.page_numbers, imp_ev.page_count)} "
+                f"| Source: `{imp_ev.matched_from}`"
+            )
+            st.text(imp_ev.matched_text or "(no matching OCR text)")
+
+
+def _render_conflicts_section(comparison: PipelineComparisonResult) -> None:
+    """Section 4: Side-by-side conflicts with source OCR text and page numbers."""
+    st.header("4. Conflicts")
+    conflicts = comparison.conflicts
+    st.info(
+        "Neither Baseline nor Improved is marked as correct. Review both extracted "
+        "values alongside their source OCR text and page numbers."
+    )
+    m1, m2 = st.columns(2)
+    m1.metric("Fields in Conflict", str(conflicts.conflict_count))
+    m2.metric("Fields Compared", str(len(conflicts.fields)))
+
+    for field_conflict in conflicts.fields:
+        _render_conflict_card(field_conflict)
 
 
 def _render_evaluation_section(report_path: Path = LATEST_COMPARISON_PATH) -> None:
@@ -220,16 +481,15 @@ def main() -> None:
                 try:
                     pipeline = get_pipeline()
                     with st.spinner("Running Baseline and Improved modes..."):
-                        baseline_res, improved_res = _run_both_modes(
+                        comparison = _run_comparison(
                             uploaded.name,
                             file_bytes,
                             pipeline,
                         )
-                    col_base, col_imp = st.columns(2)
-                    with col_base:
-                        _render_result_column("Baseline (No Preprocessing)", baseline_res)
-                    with col_imp:
-                        _render_result_column("Improved (OpenCV Preprocessing)", improved_res)
+                    _render_invoice_section(comparison)
+                    _render_confidence_section(comparison)
+                    _render_validation_section(comparison)
+                    _render_conflicts_section(comparison)
                 except NotImplementedError as exc:
                     detail = str(exc).rstrip(".")
                     st.warning(
