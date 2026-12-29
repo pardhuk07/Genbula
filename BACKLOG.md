@@ -60,6 +60,7 @@
 | M3-06 | P0 | Implement Streamlit demo UI (`src/veridoc/frontend/app.py`) | M3-03, M3-04 | Upload receipt/invoice, view side-by-side baseline vs. improved JSON, missing fields & eval summary | `src/veridoc/frontend/app.py` | IN PROGRESS (UI built & AppTest smoke-checked; awaiting M1/M2 for full demo check) |
 | M3-07 | P0 | Write unit tests for pipeline (mocked), evaluation & FastAPI endpoints | M3-03, M3-04, M3-05 | All tests pass offline using `pytest` and `TestClient` | `tests/test_pipeline.py`, `tests/test_evaluation.py`, `tests/test_api.py` | DONE |
 | M3-08 | P1 | Create CLI runner script for batch evaluation on dataset | M3-03, M3-04 | One command evaluates all 20+ samples in both modes and writes `data/outputs/comparison_report.json` | CLI entrypoint in `evaluation.py` | IN PROGRESS (CLI implemented & mock-tested; awaiting M3-02 & M1/M2 for real 20+ sample run) |
+| M3-09 | P1 | Implement conflict detection between Baseline & Improved `PipelineResult` | M3-03, M3-04 | Compares 7 fields + `items` with `evaluation.py` normalization, preserves OCR & page evidence and warnings, never chooses a value | `src/veridoc/conflict_detection.py`, `tests/test_conflict_detection.py` | IN PROGRESS (implemented with fake-based tests; awaiting review) |
 
 ---
 
