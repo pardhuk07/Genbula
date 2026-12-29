@@ -30,6 +30,7 @@ from typing import Any, Optional
 from pydantic import BaseModel
 
 from veridoc import extraction, ingestion, preprocessing, validation
+from veridoc.confidence import DocumentConfidence, score_document_confidence
 from veridoc.conflict_detection import ConflictReport, detect_conflicts
 from veridoc.interfaces import (
     DocumentLoader,
@@ -52,11 +53,13 @@ logger = logging.getLogger(__name__)
 
 
 class PipelineComparisonResult(BaseModel):
-    """Side-by-side Baseline/Improved run results paired with conflict report."""
+    """Side-by-side Baseline/Improved run results, conflicts, and confidence."""
 
     baseline: PipelineResult
     improved: PipelineResult
     conflicts: ConflictReport
+    baseline_confidence: Optional[DocumentConfidence] = None
+    improved_confidence: Optional[DocumentConfidence] = None
 
 
 def _merge_ocr_results(results: list[OCRResult]) -> tuple[str, OCRResult, float]:
@@ -279,8 +282,20 @@ class VeriDocPipeline:
             baseline_ocr_results=baseline_ocr,
             improved_ocr_results=improved_ocr,
         )
+        baseline_confidence = score_document_confidence(
+            baseline_res.extracted,
+            ocr_results=baseline_ocr,
+            warnings=baseline_res.warnings,
+        )
+        improved_confidence = score_document_confidence(
+            improved_res.extracted,
+            ocr_results=improved_ocr,
+            warnings=improved_res.warnings,
+        )
         return PipelineComparisonResult(
             baseline=baseline_res,
             improved=improved_res,
             conflicts=conflicts,
+            baseline_confidence=baseline_confidence,
+            improved_confidence=improved_confidence,
         )

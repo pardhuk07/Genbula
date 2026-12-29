@@ -1,0 +1,367 @@
+"""Unit tests for ground-truth-free field confidence scoring (M3-10b)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from veridoc.confidence import (
+    ARITHMETIC_UNAVAILABLE_SCORE,
+    NO_TOKEN_MATCH_CAP,
+    W_ARITHMETIC,
+    W_FORMAT,
+    W_OCR,
+    DocumentConfidence,
+    FieldConfidence,
+    score_document_confidence,
+)
+from veridoc.pipeline import VeriDocPipeline
+from veridoc.schemas import (
+    ExtractedDocument,
+    IngestedDocument,
+    IngestedPage,
+    InputType,
+    LineItem,
+    OCRResult,
+    OCRToken,
+)
+from veridoc.validation import TOP_LEVEL_FIELDS
+
+
+def _tok(text: str, conf: float, y: float = 10.0) -> OCRToken:
+    return OCRToken(
+        text=text,
+        confidence=conf,
+        bbox=[[0.0, y], [100.0, y], [100.0, y + 12.0], [0.0, y + 12.0]],
+    )
+
+
+def _sample_doc() -> ExtractedDocument:
+    return ExtractedDocument(
+        merchant="Acme Coffee",
+        invoice_number="INV-1001",
+        date="2025-03-15",
+        items=[
+            LineItem(name="Espresso", quantity=1.0, price=60.0),
+            LineItem(name="Bagel", quantity=1.0, price=40.0),
+        ],
+        subtotal=100.0,
+        tax=10.0,
+        total=110.0,
+    )
+
+
+def _sample_ocr(
+    merchant_conf: float = 0.96,
+    inv_conf: float = 0.95,
+    date_conf: float = 0.94,
+    item_conf: float = 0.92,
+    subtotal_conf: float = 0.93,
+    tax_conf: float = 0.91,
+    total_conf: float = 0.98,
+) -> OCRResult:
+    tokens = [
+        _tok("Acme Coffee", merchant_conf, y=10.0),
+        _tok("Invoice No: INV-1001", inv_conf, y=30.0),
+        _tok("Date: 2025-03-15", date_conf, y=50.0),
+        _tok("Espresso 1 60.00", item_conf, y=80.0),
+        _tok("Bagel 1 40.00", item_conf, y=100.0),
+        _tok("Subtotal: 100.00", subtotal_conf, y=130.0),
+        _tok("Tax 10%: 10.00", tax_conf, y=150.0),
+        _tok("Total: 110.00", total_conf, y=170.0),
+    ]
+    mean_conf = sum(t.confidence for t in tokens) / len(tokens)
+    return OCRResult(
+        page_number=1,
+        raw_text="\n".join(t.text for t in tokens),
+        tokens=tokens,
+        mean_confidence=mean_conf,
+    )
+
+
+def test_scores_all_seven_fields_with_exact_formula() -> None:
+    doc = _sample_doc()
+    ocr = _sample_ocr()
+    result = score_document_confidence(doc, ocr_results=ocr)
+
+    assert isinstance(result, DocumentConfidence)
+    assert tuple(result.fields.keys()) == TOP_LEVEL_FIELDS
+    assert result.arithmetic_agrees is True
+
+    merchant = result.fields["merchant"]
+    assert isinstance(merchant, FieldConfidence)
+    expected_merchant = round((W_OCR * 0.96 + W_FORMAT * 1.0) / (W_OCR + W_FORMAT), 4)
+    assert merchant.score == pytest.approx(expected_merchant, abs=1e-4)
+    assert merchant.signals.present is True
+    assert merchant.signals.ocr_token_confidence == pytest.approx(0.96, abs=1e-4)
+    assert merchant.signals.format_match is True
+    assert merchant.signals.arithmetic_agrees is None
+    assert merchant.signals.matched_token_count == 1
+
+    total = result.fields["total"]
+    expected_total = round(W_OCR * 0.98 + W_FORMAT * 1.0 + W_ARITHMETIC * 1.0, 4)
+    assert total.score == pytest.approx(expected_total, abs=1e-4)
+    assert total.signals.arithmetic_agrees is True
+    assert total.signals.arithmetic_score == 1.0
+    assert total.signals.matched_token_texts == ["Total: 110.00"]
+
+    items = result.fields["items"]
+    expected_items = round(W_OCR * 0.92 + W_FORMAT * 1.0 + W_ARITHMETIC * 1.0, 4)
+    assert items.score == pytest.approx(expected_items, abs=1e-4)
+    assert items.signals.arithmetic_agrees is True
+
+    expected_mean = round(sum(f.score for f in result.fields.values()) / 7.0, 4)
+    assert result.mean_score == pytest.approx(expected_mean, abs=1e-4)
+
+
+def test_uses_matching_token_confidence_not_document_mean() -> None:
+    doc = _sample_doc()
+    ocr = _sample_ocr(
+        merchant_conf=0.99,
+        inv_conf=0.99,
+        date_conf=0.99,
+        item_conf=0.99,
+        subtotal_conf=0.99,
+        tax_conf=0.99,
+        total_conf=0.30,
+    )
+    assert ocr.mean_confidence > 0.85
+
+    result = score_document_confidence(doc, ocr_results=ocr)
+    total = result.fields["total"]
+    assert total.signals.ocr_token_confidence == pytest.approx(0.30, abs=1e-4)
+    expected_total = round(W_OCR * 0.30 + W_FORMAT * 1.0 + W_ARITHMETIC * 1.0, 4)
+    assert total.score == pytest.approx(expected_total, abs=1e-4)
+    assert result.fields["merchant"].score > total.score
+
+
+def test_missing_fields_score_zero_and_record_reason() -> None:
+    empty = ExtractedDocument()
+    result = score_document_confidence(empty, ocr_results=_sample_ocr())
+
+    assert result.mean_score == 0.0
+    assert result.arithmetic_agrees is None
+    for name in TOP_LEVEL_FIELDS:
+        fc = result.fields[name]
+        assert fc.score == 0.0
+        assert fc.signals.present is False
+        assert fc.signals.ocr_token_confidence is None
+        assert fc.signals.matched_token_count == 0
+        assert "missing_value" in fc.signals.reasons
+
+
+def test_no_matching_token_caps_score_and_records_reason() -> None:
+    doc = _sample_doc()
+    unrelated_ocr = OCRResult(
+        page_number=1,
+        raw_text="Unrelated text 999.99",
+        tokens=[_tok("Unrelated text 999.99", 0.99)],
+        mean_confidence=0.99,
+    )
+    result = score_document_confidence(doc, ocr_results=unrelated_ocr)
+
+    for name in TOP_LEVEL_FIELDS:
+        fc = result.fields[name]
+        assert fc.score <= NO_TOKEN_MATCH_CAP
+        assert fc.signals.ocr_token_confidence is None
+        assert fc.signals.matched_token_count == 0
+        assert "no_matching_ocr_token" in fc.signals.reasons
+
+
+def test_no_ocr_tokens_available_caps_score_and_records_reason() -> None:
+    result = score_document_confidence(_sample_doc(), ocr_results=None)
+    for name in TOP_LEVEL_FIELDS:
+        fc = result.fields[name]
+        assert fc.score <= NO_TOKEN_MATCH_CAP
+        assert "no_ocr_tokens_available" in fc.signals.reasons
+
+
+def test_arithmetic_mismatch_penalizes_summary_and_items_and_records_warning() -> None:
+    doc = _sample_doc().model_copy(update={"total": 125.0, "subtotal": 90.0})
+    ocr = OCRResult(
+        page_number=1,
+        raw_text="test",
+        tokens=[
+            _tok("Acme Coffee", 0.95, y=10.0),
+            _tok("Invoice No: INV-1001", 0.95, y=30.0),
+            _tok("Date: 2025-03-15", 0.95, y=50.0),
+            _tok("Espresso 1 60.00", 0.95, y=80.0),
+            _tok("Bagel 1 40.00", 0.95, y=100.0),
+            _tok("Subtotal: 90.00", 0.95, y=130.0),
+            _tok("Tax: 10.00", 0.95, y=150.0),
+            _tok("Total: 125.00", 0.95, y=170.0),
+        ],
+        mean_confidence=0.95,
+    )
+    warning_msg = (
+        "Arithmetic mismatch: subtotal (90.00) + tax (10.00) = 100.00, "
+        "but total is 125.00."
+    )
+    result = score_document_confidence(doc, ocr_results=ocr, warnings=[warning_msg])
+
+    assert result.arithmetic_agrees is False
+    for name in ("subtotal", "tax", "total"):
+        fc = result.fields[name]
+        assert fc.signals.arithmetic_agrees is False
+        assert fc.signals.arithmetic_score == 0.0
+        assert fc.signals.validation_warning == warning_msg
+        assert "arithmetic_mismatch" in fc.signals.reasons
+        expected = round(W_OCR * 0.95 + W_FORMAT * 1.0 + W_ARITHMETIC * 0.0, 4)
+        assert fc.score == pytest.approx(expected, abs=1e-4)
+
+    items_fc = result.fields["items"]
+    assert items_fc.signals.arithmetic_agrees is False
+    assert "items_sum_mismatch" in items_fc.signals.reasons
+
+
+def test_arithmetic_unavailable_uses_neutral_score() -> None:
+    doc = ExtractedDocument(total=110.0)
+    ocr = OCRResult(page_number=1, raw_text="Total: 110.00", tokens=[_tok("Total: 110.00", 0.90)])
+    result = score_document_confidence(doc, ocr_results=ocr)
+
+    total = result.fields["total"]
+    assert total.signals.arithmetic_agrees is None
+    assert total.signals.arithmetic_score == ARITHMETIC_UNAVAILABLE_SCORE
+    assert "arithmetic_check_unavailable" in total.signals.reasons
+    expected = round(W_OCR * 0.90 + W_FORMAT * 1.0 + W_ARITHMETIC * ARITHMETIC_UNAVAILABLE_SCORE, 4)
+    assert total.score == pytest.approx(expected, abs=1e-4)
+
+
+def test_format_checks_and_non_iso_date() -> None:
+    doc = ExtractedDocument(
+        merchant="INVOICE",
+        invoice_number="ABCDEF",
+        date="15/03/2025",
+        total=10.123,
+    )
+    ocr = OCRResult(
+        page_number=1,
+        raw_text="INVOICE\nABCDEF\n15/03/2025\nTotal 10.123",
+        tokens=[
+            _tok("INVOICE", 0.90, y=10.0),
+            _tok("ABCDEF", 0.90, y=30.0),
+            _tok("15/03/2025", 0.90, y=50.0),
+            _tok("Total 10.123", 0.90, y=70.0),
+        ],
+    )
+    result = score_document_confidence(doc, ocr_results=ocr)
+
+    assert result.fields["merchant"].signals.format_match is False
+    assert "format_mismatch" in result.fields["merchant"].signals.reasons
+    assert result.fields["invoice_number"].signals.format_match is False
+    assert "format_mismatch" in result.fields["invoice_number"].signals.reasons
+    assert result.fields["date"].signals.format_match is True
+    assert result.fields["date"].signals.format_score == 0.75
+    assert "non_iso_date_format" in result.fields["date"].signals.reasons
+    assert result.fields["total"].signals.format_match is False
+    assert "format_mismatch" in result.fields["total"].signals.reasons
+
+
+def test_summary_label_disambiguation_and_separate_label_amount_tokens() -> None:
+    doc = ExtractedDocument(subtotal=100.0, tax=10.0, total=100.0)
+    ocr = OCRResult(
+        page_number=1,
+        raw_text="",
+        tokens=[
+            _tok("Subtotal", 0.99, y=10.0),
+            _tok("100.00", 0.97, y=10.0),
+            _tok("Tax 10%", 0.99, y=30.0),
+            _tok("10.00", 0.88, y=30.0),
+            _tok("Total", 0.99, y=50.0),
+            _tok("100.00", 0.52, y=50.0),
+        ],
+    )
+    result = score_document_confidence(doc, ocr_results=ocr)
+
+    assert result.fields["subtotal"].signals.ocr_token_confidence == pytest.approx(0.97, abs=1e-4)
+    assert result.fields["tax"].signals.ocr_token_confidence == pytest.approx(0.88, abs=1e-4)
+    assert result.fields["total"].signals.ocr_token_confidence == pytest.approx(0.52, abs=1e-4)
+
+
+def test_percentage_token_not_matched_as_tax_amount() -> None:
+    doc = ExtractedDocument(tax=18.0)
+    ocr = OCRResult(
+        page_number=1,
+        raw_text="GST 18%",
+        tokens=[_tok("GST 18%", 0.99)],
+    )
+    result = score_document_confidence(doc, ocr_results=ocr)
+
+    assert result.fields["tax"].signals.matched_token_count == 0
+    assert result.fields["tax"].score <= NO_TOKEN_MATCH_CAP
+    assert "no_matching_ocr_token" in result.fields["tax"].signals.reasons
+
+
+def test_ocr_digit_confusion_and_multipage_tokens_supported() -> None:
+    doc = ExtractedDocument(merchant="Cafe Luna", total=100.0)
+    page1 = OCRResult(page_number=1, raw_text="Cafe Luna", tokens=[_tok("Cafe Luna", 0.92)])
+    page2 = OCRResult(page_number=2, raw_text="Total 1OO.00", tokens=[_tok("Total 1OO.00", 0.65)])
+
+    result = score_document_confidence(doc, ocr_results=[page1, page2])
+    assert result.fields["merchant"].signals.ocr_token_confidence == pytest.approx(0.92, abs=1e-4)
+    assert result.fields["total"].signals.ocr_token_confidence == pytest.approx(0.65, abs=1e-4)
+    assert "ocr_digit_confusion_normalized" in result.fields["total"].signals.reasons
+
+
+def test_does_not_mutate_extracted_document() -> None:
+    doc = _sample_doc()
+    before = doc.model_dump()
+    score_document_confidence(doc, ocr_results=_sample_ocr())
+    assert doc.model_dump() == before
+
+
+def test_invoice_number_word_boundary_prevents_substring_false_match() -> None:
+    doc = ExtractedDocument(invoice_number="123")
+    ocr = OCRResult(
+        page_number=1,
+        raw_text="Invoice No: INV-12345",
+        tokens=[_tok("Invoice No: INV-12345", 0.99)],
+    )
+    result = score_document_confidence(doc, ocr_results=ocr)
+    assert result.fields["invoice_number"].signals.matched_token_count == 0
+    assert result.fields["invoice_number"].score <= NO_TOKEN_MATCH_CAP
+
+
+def test_pipeline_compare_exposes_per_mode_confidence() -> None:
+    class _FakeLoader:
+        def load_document(self, file_path: Path) -> IngestedDocument:
+            img = np.full((10, 10, 3), 255, dtype=np.uint8)
+            return IngestedDocument(
+                source_path=str(file_path),
+                input_type=InputType.IMAGE,
+                pages=[IngestedPage(page_number=1, image=img, source_path=str(file_path))],
+            )
+
+    class _FakePreprocessor:
+        def preprocess_image(
+            self,
+            image: Any,
+            config: dict[str, Any] | None = None,
+        ) -> tuple[Any, list[str]]:
+            return np.full_like(image, 128), ["grayscale"]
+
+    class _FakeOCR:
+        def run(self, image: Any, page_number: int = 1) -> OCRResult:
+            is_improved = int(image[0, 0, 0]) == 128
+            return _sample_ocr(total_conf=0.97 if is_improved else 0.55)
+
+    pipeline = VeriDocPipeline(
+        document_loader=_FakeLoader(),
+        preprocessor=_FakePreprocessor(),
+        ocr_engine=_FakeOCR(),
+    )
+    comparison = pipeline.compare(Path("sample_receipt.png"))
+
+    assert comparison.baseline_confidence is not None
+    assert comparison.improved_confidence is not None
+    base_total_conf = comparison.baseline_confidence.fields["total"].signals.ocr_token_confidence
+    imp_total_conf = comparison.improved_confidence.fields["total"].signals.ocr_token_confidence
+    assert base_total_conf == pytest.approx(0.55, abs=1e-4)
+    assert imp_total_conf == pytest.approx(0.97, abs=1e-4)
+    assert (
+        comparison.improved_confidence.fields["total"].score
+        > comparison.baseline_confidence.fields["total"].score
+    )
