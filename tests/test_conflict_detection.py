@@ -304,3 +304,38 @@ def test_detect_conflicts_rejects_wrong_modes() -> None:
         detect_conflicts(imp, imp)
     with pytest.raises(ValueError, match="mode='improved'"):
         detect_conflicts(base, base)
+
+
+def test_numeric_evidence_respects_digit_boundaries() -> None:
+    """Regression: subtotal=8.0 or item price=18.0 must not match dates/phones/18.00."""
+    base_pages = [
+        OCRResult(
+            page_number=1,
+            raw_text="Date:2026-12-08\nPh:555-0189\n18.00\ne8.00\n8.00\nTotal: 52.00.",
+            tokens=[
+                OCRToken(text="Date:2026-12-08", confidence=0.95),
+                OCRToken(text="Ph:555-0189", confidence=0.95),
+                OCRToken(text="18.00", confidence=0.95),
+                OCRToken(text="e8.00", confidence=0.95),
+                OCRToken(text="8.00", confidence=0.95),
+                OCRToken(text="52.00.", confidence=0.95),
+            ],
+        )
+    ]
+    base = _make_result(
+        ExecutionMode.BASELINE,
+        ExtractedDocument(
+            subtotal=8.0,
+            total=52.0,
+            items=[LineItem(name="Part A", quantity=1.0, price=18.0)],
+        ),
+        raw_text=base_pages[0].raw_text,
+    )
+    imp = _make_result(ExecutionMode.IMPROVED, ExtractedDocument(), raw_text="")
+
+    report = detect_conflicts(base, imp, baseline_ocr_results=base_pages)
+    fmap = _field_map(report)
+
+    assert fmap["subtotal"].evidence.baseline.matched_text == "e8.00\n8.00"
+    assert fmap["items"].evidence.baseline.matched_text == "18.00"
+    assert fmap["total"].evidence.baseline.matched_text == "52.00."

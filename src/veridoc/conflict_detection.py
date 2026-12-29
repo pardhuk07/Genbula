@@ -12,6 +12,7 @@ recomputes validation — existing validation warnings are surfaced verbatim.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
@@ -36,6 +37,7 @@ from veridoc.schemas import (
 logger = logging.getLogger(__name__)
 
 _STRING_FIELDS: frozenset[str] = frozenset({"merchant", "invoice_number", "date"})
+_NUMERIC_TERM_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
 
 class ModeEvidence(BaseModel):
@@ -129,11 +131,22 @@ def _numeric_terms(amount: float) -> list[str]:
 
 
 def _text_matches_any(candidate: str, terms: list[str]) -> bool:
-    """Return True if normalized candidate text contains any search term."""
+    """Return True if normalized candidate text contains any search term.
+
+    Numeric terms use digit/decimal boundaries so values like ``8`` or ``18``
+    do not falsely match dates, phone numbers, or larger amounts (e.g., ``18.00``).
+    """
     if not terms:
         return False
     norm = _normalize_for_search(candidate)
-    return any(term in norm for term in terms)
+    for term in terms:
+        if _NUMERIC_TERM_RE.match(term):
+            pattern = rf"(?<![0-9.]){re.escape(term)}(?![0-9]|\.[0-9])"
+            if re.search(pattern, norm):
+                return True
+        elif term in norm:
+            return True
+    return False
 
 
 def _extract_mode_evidence(
