@@ -30,7 +30,21 @@ Signal Definitions (all normalized to [0.0, 1.0])
 3. ``multi_pass_agreement`` (optional, supplied by Member 3):
    Per-field agreement score in [0.0, 1.0] across multiple OCR/extraction passes.
 4. ``input_quality`` (optional, supplied by Member 1):
-   Document-level image quality score in [0.0, 1.0].
+   Document-level image quality score in [0.0, 1.0]. Raw metrics from Member 1's
+   ``ImageQualityMetrics`` (``blur_variance``, ``skew_degrees``,
+   ``contrast_stddev``, ``brightness_mean``) can be converted with
+   ``normalize_image_quality()``:
+   - ``blur_variance`` (Laplacian variance, >= 0): linear ramp ``[0, 150] -> [0, 1]``,
+     clamped to ``1.0`` above ``150.0``.
+   - ``skew_degrees`` (tilt angle): linear decay on ``abs(skew)`` from ``1.0`` at
+     ``0°`` to ``0.0`` at ``>= 15°``.
+   - ``contrast_stddev`` (grayscale std dev, >= 0): linear ramp ``[0, 60] -> [0, 1]``,
+     clamped to ``1.0`` above ``60.0``.
+   - ``brightness_mean`` (grayscale mean intensity, ``[0, 255]``): ``1.0`` inside
+     ``[140, 235]``, linear ramp to ``0.0`` at ``0`` and ``255``.
+   Note: ``veridoc.image_quality`` is not present on this branch yet, so these
+   normalization bounds are conservative initial heuristics and should be
+   re-aligned once Member 1's module is merged.
 
 Unavailable-Signal Handling
 ---------------------------
@@ -82,6 +96,20 @@ SIGNAL_NAMES: tuple[str, ...] = (
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+IMAGE_QUALITY_METRICS: tuple[str, ...] = (
+    "blur_variance",
+    "skew_degrees",
+    "contrast_stddev",
+    "brightness_mean",
+)
+
+# Conservative initial normalization references (see module docstring).
+_BLUR_SHARP_REF = 150.0
+_SKEW_MAX_REF_DEG = 15.0
+_CONTRAST_GOOD_REF = 60.0
+_BRIGHTNESS_LOW_IDEAL = 140.0
+_BRIGHTNESS_HIGH_IDEAL = 235.0
+
 
 @dataclass(frozen=True)
 class FieldConfidence:
@@ -92,6 +120,84 @@ class FieldConfidence:
     is_missing: bool
     signals: dict[str, Optional[float]]
     available_signal_count: int
+
+
+def _extract_finite_metric(metrics: Any, key: str) -> Optional[float]:
+    """Read a numeric metric from a mapping or attribute object safely."""
+    raw = metrics.get(key) if isinstance(metrics, Mapping) else getattr(metrics, key, None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring invalid image-quality metric '%s': %r", key, raw)
+        return None
+    if not math.isfinite(value):
+        logger.warning("Ignoring non-finite image-quality metric '%s': %r", key, raw)
+        return None
+    return value
+
+
+def _normalize_blur_variance(value: float) -> Optional[float]:
+    if value < 0.0:
+        return None
+    return max(0.0, min(1.0, value / _BLUR_SHARP_REF))
+
+
+def _normalize_skew_degrees(value: float) -> float:
+    return max(0.0, min(1.0, 1.0 - abs(value) / _SKEW_MAX_REF_DEG))
+
+
+def _normalize_contrast_stddev(value: float) -> Optional[float]:
+    if value < 0.0:
+        return None
+    return max(0.0, min(1.0, value / _CONTRAST_GOOD_REF))
+
+
+def _normalize_brightness_mean(value: float) -> Optional[float]:
+    if value < 0.0 or value > 255.0:
+        return None
+    if _BRIGHTNESS_LOW_IDEAL <= value <= _BRIGHTNESS_HIGH_IDEAL:
+        return 1.0
+    if value < _BRIGHTNESS_LOW_IDEAL:
+        return value / _BRIGHTNESS_LOW_IDEAL
+    return (255.0 - value) / (255.0 - _BRIGHTNESS_HIGH_IDEAL)
+
+
+def normalize_image_quality(metrics: Any) -> Optional[float]:
+    """Convert raw Member 1 image-quality metrics into a normalized score in [0.0, 1.0].
+
+    Accepts a mapping or an object (such as ``ImageQualityMetrics``) exposing
+    ``blur_variance``, ``skew_degrees``, ``contrast_stddev``, and
+    ``brightness_mean``. Unavailable (``None``), non-finite, or out-of-domain
+    metrics are excluded rather than treated as zero.
+
+    Returns:
+        Mean of available normalized metric scores in ``[0.0, 1.0]``, or
+        ``None`` if no usable metrics are present.
+    """
+    if metrics is None:
+        return None
+
+    normalizers = (
+        ("blur_variance", _normalize_blur_variance),
+        ("skew_degrees", _normalize_skew_degrees),
+        ("contrast_stddev", _normalize_contrast_stddev),
+        ("brightness_mean", _normalize_brightness_mean),
+    )
+
+    scores: list[float] = []
+    for key, fn in normalizers:
+        raw_val = _extract_finite_metric(metrics, key)
+        if raw_val is None:
+            continue
+        normalized = fn(raw_val)
+        if normalized is not None:
+            scores.append(normalized)
+
+    if not scores:
+        return None
+    return round(sum(scores) / len(scores), 4)
 
 
 def _normalize_optional_score(value: Any, label: str) -> Optional[float]:

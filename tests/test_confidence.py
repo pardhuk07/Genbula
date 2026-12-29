@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from veridoc.confidence import (
     SEVEN_FIELDS,
     FieldConfidence,
+    normalize_image_quality,
     score_document_fields,
     score_field,
 )
@@ -130,3 +133,81 @@ def test_score_document_fields_accepts_dict_and_rejects_bad_input() -> None:
 
     with pytest.raises(ValueError, match="ExtractedDocument or mapping"):
         score_document_fields("not-a-doc")  # type: ignore[arg-type]
+
+
+def test_normalize_image_quality_all_four_metrics_object_and_dict() -> None:
+    ideal = SimpleNamespace(
+        blur_variance=200.0,
+        skew_degrees=0.0,
+        contrast_stddev=75.0,
+        brightness_mean=200.0,
+    )
+    assert normalize_image_quality(ideal) == 1.0
+
+    # Partial known values:
+    # blur=75/150=0.5, skew=3/15=0.2 -> 0.8, contrast=30/60=0.5, brightness=70/140=0.5
+    # mean = (0.5 + 0.8 + 0.5 + 0.5) / 4 = 0.575
+    typical = {
+        "blur_variance": 75.0,
+        "skew_degrees": -3.0,
+        "contrast_stddev": 30.0,
+        "brightness_mean": 70.0,
+    }
+    assert normalize_image_quality(typical) == pytest.approx(0.575)
+
+
+def test_normalize_image_quality_excludes_missing_metrics_and_handles_all_missing() -> None:
+    # Only skew=0 (1.0) and blur=75 (0.5) available -> mean = 0.75 (not 0.375).
+    partial = {"blur_variance": 75.0, "skew_degrees": 0.0}
+    assert normalize_image_quality(partial) == pytest.approx(0.75)
+
+    assert normalize_image_quality(None) is None
+    assert normalize_image_quality({}) is None
+    assert (
+        normalize_image_quality(
+            {
+                "blur_variance": None,
+                "skew_degrees": None,
+                "contrast_stddev": None,
+                "brightness_mean": None,
+            }
+        )
+        is None
+    )
+
+
+def test_normalize_image_quality_rejects_invalid_non_finite_and_out_of_domain() -> None:
+    bad = {
+        "blur_variance": float("nan"),
+        "skew_degrees": float("inf"),
+        "contrast_stddev": -5.0,
+        "brightness_mean": 300.0,
+    }
+    assert normalize_image_quality(bad) is None
+
+    mixed = {
+        "blur_variance": True,
+        "skew_degrees": "bad",
+        "contrast_stddev": -1.0,
+        "brightness_mean": 180.0,  # valid -> 1.0
+    }
+    assert normalize_image_quality(mixed) == 1.0
+
+
+def test_normalize_image_quality_boundaries_always_in_unit_interval() -> None:
+    samples = [
+        {"blur_variance": 0.0, "skew_degrees": 45.0, "contrast_stddev": 0.0, "brightness_mean": 0.0},
+        {"blur_variance": 0.0, "skew_degrees": -15.0, "contrast_stddev": 0.0, "brightness_mean": 255.0},
+        {"blur_variance": 150.0, "skew_degrees": 0.0, "contrast_stddev": 60.0, "brightness_mean": 140.0},
+        {"blur_variance": 5000.0, "skew_degrees": 0.0, "contrast_stddev": 128.0, "brightness_mean": 235.0},
+    ]
+    assert normalize_image_quality(samples[0]) == 0.0
+    assert normalize_image_quality(samples[1]) == 0.0
+    assert normalize_image_quality(samples[2]) == 1.0
+    assert normalize_image_quality(samples[3]) == 1.0
+
+    # Integrate cleanly into score_field without breaking existing API.
+    quality_score = normalize_image_quality({"blur_variance": 150.0, "skew_degrees": 0.0})
+    fc = score_field("total", value=100.0, input_quality=quality_score)
+    assert fc.signals["input_quality"] == 1.0
+    assert fc.score == 1.0
