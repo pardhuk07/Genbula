@@ -114,23 +114,9 @@ _MONTHS: dict[str, int] = {
     "dec": 12, "december": 12,
 }
 
-_SUBTOTAL_LABEL_RE = re.compile(
-    r"\b(?:sub[\s\-]*total|net\s+amount|taxable\s+amount|total\s+before\s+tax)\b",
-    re.IGNORECASE,
-)
-_TAX_LABEL_RE = re.compile(
-    r"\b(?:total\s+tax|sales\s+tax|tax|vat|gst|igst)\b",
-    re.IGNORECASE,
-)
 _TAX_EXCLUDE_RE = re.compile(
     r"\b(?:tax\s+invoice|taxable|before\s+tax|gstin|gst\s*no|tax\s+id|"
     r"excl\.?\s*tax|tax[\-\s]?exempt)\b",
-    re.IGNORECASE,
-)
-_TOTAL_LABEL_RE = re.compile(
-    r"\b(?:grand\s+total|total\s+amount|amount\s+payable|net\s+payable|"
-    r"balance\s+due|total\s+due|bill\s+total|invoice\s+total|final\s+total|"
-    r"tot[ao][l!1])\b",
     re.IGNORECASE,
 )
 _TOTAL_EXCLUDE_RE = re.compile(
@@ -138,6 +124,43 @@ _TOTAL_EXCLUDE_RE = re.compile(
     r"savings?|discount|before\s+tax))\b",
     re.IGNORECASE,
 )
+
+# Strict structural patterns so summary matching accepts only real label/value
+# tokens and ignores prose/footer notes or equations (with or without "Note:").
+_SUMMARY_CURR_PRE_STR = r"(?:₹|\$|€|£|<|\brs\.?|\binr|\busd|\beur|\bgbp|e(?=\s*[0-9OoIlS]))"
+_SUMMARY_CURR_POST_STR = r"(?:₹|\$|€|£|\brs\.?|\binr|\busd|\beur|\bgbp)"
+_SUMMARY_AMT_STR = r"[0-9OoIlS]+(?:[.,:][0-9OoIlS]+)*"
+_SUMMARY_LABEL_BODY: dict[str, str] = {
+    "subtotal": r"(?:sub[\s\-]*total|net\s+amount|taxable\s+amount|total\s+before\s+tax)",
+    "tax": (
+        r"(?:total\s+tax|sales\s+tax|tax|vat|gst|igst)"
+        r"(?:\s*(?:@\s*)?\(?\s*\d+(?:\.\d+)?\s*%\s*\)?)?"
+    ),
+    "total": (
+        r"(?:grand\s+total|total\s+amount|amount\s+payable|net\s+payable|"
+        r"balance\s+due|total\s+due|bill\s+total|invoice\s+total|final\s+total|"
+        r"tot[ao][l!1])"
+    ),
+}
+_SUMMARY_LABEL_ONLY_RES: dict[str, re.Pattern[str]] = {
+    name: re.compile(rf"^\s*[.,;:\s]*{body}\s*[:\-=.,;!]*\s*$", re.IGNORECASE)
+    for name, body in _SUMMARY_LABEL_BODY.items()
+}
+_SUMMARY_LABELED_AMOUNT_RES: dict[str, re.Pattern[str]] = {
+    name: re.compile(
+        rf"^\s*[.,;:\s]*{body}(?:\s*[:\-=.,;]+\s*|\s+)"
+        rf"(?:{_SUMMARY_CURR_PRE_STR}\s*)?{_SUMMARY_AMT_STR}"
+        rf"(?:\s*{_SUMMARY_CURR_POST_STR})?\s*[:.,;]*\s*$",
+        re.IGNORECASE,
+    )
+    for name, body in _SUMMARY_LABEL_BODY.items()
+}
+_STANDALONE_AMOUNT_RE = re.compile(
+    rf"^\s*(?:{_SUMMARY_CURR_PRE_STR}\s*)?{_SUMMARY_AMT_STR}"
+    rf"(?:\s*{_SUMMARY_CURR_POST_STR})?\s*[:.,;]*\s*$",
+    re.IGNORECASE,
+)
+
 _ANY_SUMMARY_LABEL_RE = re.compile(
     r"\b(?:sub[\s\-]*total|grand\s+total|total\s+amount|amount\s+payable|"
     r"net\s+payable|net\s+amount|taxable\s+amount|total\s+before\s+tax|"
@@ -464,20 +487,32 @@ def _extract_token_amounts(text: str) -> list[tuple[float, bool, bool]]:
 
 
 def _matches_summary_label(text: str, field_name: str) -> bool:
-    """Return True if text carries the summary label for subtotal/tax/total."""
-    if field_name == "subtotal":
-        return bool(_SUBTOTAL_LABEL_RE.search(text))
+    """Return True if text is a standalone summary label token for subtotal/tax/total."""
+    pattern = _SUMMARY_LABEL_ONLY_RES.get(field_name)
+    if pattern is None or not pattern.match(text):
+        return False
     if field_name == "tax":
-        return bool(_TAX_LABEL_RE.search(text)) and not bool(_TAX_EXCLUDE_RE.search(text))
+        return not bool(_TAX_EXCLUDE_RE.search(text))
     if field_name == "total":
-        return bool(_TOTAL_LABEL_RE.search(text)) and not bool(_TOTAL_EXCLUDE_RE.search(text))
-    return False
+        return not bool(_TOTAL_EXCLUDE_RE.search(text))
+    return True
 
 
-def _matches_other_summary_label(text: str, field_name: str) -> bool:
-    """Return True if text explicitly labels a different summary field."""
-    other_fields = [name for name in ("subtotal", "tax", "total") if name != field_name]
-    return any(_matches_summary_label(text, other) for other in other_fields)
+def _is_labeled_summary_amount_token(text: str, field_name: str) -> bool:
+    """Return True if text is a real single-token '<label> <amount>' summary line."""
+    pattern = _SUMMARY_LABELED_AMOUNT_RES.get(field_name)
+    if pattern is None or not pattern.match(text):
+        return False
+    if field_name == "tax":
+        return not bool(_TAX_EXCLUDE_RE.search(text))
+    if field_name == "total":
+        return not bool(_TOTAL_EXCLUDE_RE.search(text))
+    return True
+
+
+def _is_standalone_amount_token(text: str) -> bool:
+    """Return True if text contains only an optional currency symbol and amount."""
+    return bool(_STANDALONE_AMOUNT_RE.match(text))
 
 
 def _match_amount_tokens(
@@ -509,7 +544,9 @@ def _match_amount_tokens(
 
     if field_name in ("subtotal", "tax", "total"):
         same_token_label = [
-            entry for entry in candidates if _matches_summary_label(entry[0].token.text, field_name)
+            entry
+            for entry in candidates
+            if _is_labeled_summary_amount_token(entry[0].token.text, field_name)
         ]
         if same_token_label:
             chosen = _prefer_monetary(same_token_label)
@@ -518,13 +555,11 @@ def _match_amount_tokens(
         label_tokens = [
             item for item in indexed_tokens if _matches_summary_label(item.token.text, field_name)
         ]
-        non_other_pool = [
-            entry
-            for entry in candidates
-            if not _matches_other_summary_label(entry[0].token.text, field_name)
+        standalone_pool = [
+            entry for entry in candidates if _is_standalone_amount_token(entry[0].token.text)
         ]
         adj_tokens = _select_by_label_proximity(
-            [entry[0] for entry in non_other_pool],
+            [entry[0] for entry in standalone_pool],
             label_tokens,
             median_height,
         )
@@ -532,14 +567,14 @@ def _match_amount_tokens(
             adj_keys = {(tok.page_number, tok.index) for tok in adj_tokens}
             adjacent_label = [
                 entry
-                for entry in non_other_pool
+                for entry in standalone_pool
                 if (entry[0].page_number, entry[0].index) in adj_keys
             ]
             chosen = _prefer_monetary(adjacent_label)
             return [e[0] for e in chosen], any(e[2] for e in chosen)
 
-        if non_other_pool:
-            chosen = _prefer_monetary(non_other_pool)
+        if standalone_pool:
+            chosen = _prefer_monetary(standalone_pool)
             return [e[0] for e in chosen], any(e[2] for e in chosen)
         return [], False
 

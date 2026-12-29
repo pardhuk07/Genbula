@@ -365,3 +365,86 @@ def test_pipeline_compare_exposes_per_mode_confidence() -> None:
         comparison.improved_confidence.fields["total"].score
         > comparison.baseline_confidence.fields["total"].score
     )
+
+
+def test_footer_note_with_prefix_ignored_for_total_evidence() -> None:
+    note_line = "Note: Deliberate wrong printed total sample (45.00 + 3.60 != 58.60)."
+    doc = ExtractedDocument(subtotal=45.0, tax=3.6, total=58.6)
+
+    # Split label/value tokens plus a high-confidence Note line.
+    ocr_split = OCRResult(
+        page_number=1,
+        raw_text=note_line,
+        tokens=[
+            _tok("Total", 0.99, y=50.0),
+            _tok("$58.60", 0.62, y=50.0),
+            _tok(note_line, 0.98, y=90.0),
+        ],
+    )
+    res_split = score_document_confidence(doc, ocr_results=ocr_split)
+    assert res_split.fields["total"].signals.matched_token_texts == ["$58.60"]
+    assert res_split.fields["total"].signals.ocr_token_confidence == pytest.approx(0.62, abs=1e-4)
+
+    # Combined real label/value token plus the Note line.
+    ocr_combined = OCRResult(
+        page_number=1,
+        raw_text=note_line,
+        tokens=[
+            _tok("Total $58.60", 0.71, y=50.0),
+            _tok(note_line, 0.98, y=90.0),
+        ],
+    )
+    res_combined = score_document_confidence(doc, ocr_results=ocr_combined)
+    assert res_combined.fields["total"].signals.matched_token_texts == ["Total $58.60"]
+
+    # Note line alone must not match at all.
+    ocr_note_only = OCRResult(
+        page_number=1,
+        raw_text=note_line,
+        tokens=[_tok(note_line, 0.98, y=90.0)],
+    )
+    res_note_only = score_document_confidence(doc, ocr_results=ocr_note_only)
+    assert res_note_only.fields["total"].signals.matched_token_count == 0
+    assert "no_matching_ocr_token" in res_note_only.fields["total"].signals.reasons
+
+
+def test_footer_equations_without_note_prefix_ignored_for_summary_fields() -> None:
+    subtotal_footer = "Deliberate item-to-subtotal mismatch (items sum 1200.00 != 1100.00)."
+    total_footer = "Missing invoice number and wrong printed total (40+8 != 52)."
+    tax_footer = "Estimated tax difference explained (5.00 + 3.00 != 8.00)."
+    doc = ExtractedDocument(subtotal=1100.0, tax=8.0, total=52.0)
+
+    # Footer lines alone produce zero matches across subtotal, tax, and total.
+    ocr_footers_only = OCRResult(
+        page_number=1,
+        raw_text="",
+        tokens=[
+            _tok(subtotal_footer, 0.99, y=100.0),
+            _tok(total_footer, 0.99, y=120.0),
+            _tok(tax_footer, 0.99, y=140.0),
+            _tok("Note: wrong printed total", 0.99, y=160.0),
+            _tok("(40+8 != 52)", 0.99, y=160.0),
+        ],
+    )
+    res_only = score_document_confidence(doc, ocr_results=ocr_footers_only)
+    for field_name in ("subtotal", "tax", "total"):
+        assert res_only.fields[field_name].signals.matched_token_count == 0
+        assert "no_matching_ocr_token" in res_only.fields[field_name].signals.reasons
+
+    # Real summary lines win and footers are excluded even with higher OCR conf.
+    ocr_with_real = OCRResult(
+        page_number=1,
+        raw_text="",
+        tokens=[
+            _tok("Subtotal: ₹1,100.00", 0.70, y=20.0),
+            _tok("Tax (8%) $8.00", 0.72, y=40.0),
+            _tok("Total: €52.00", 0.74, y=60.0),
+            _tok(subtotal_footer, 0.99, y=100.0),
+            _tok(tax_footer, 0.99, y=120.0),
+            _tok(total_footer, 0.99, y=140.0),
+        ],
+    )
+    res_real = score_document_confidence(doc, ocr_results=ocr_with_real)
+    assert res_real.fields["subtotal"].signals.matched_token_texts == ["Subtotal: ₹1,100.00"]
+    assert res_real.fields["tax"].signals.matched_token_texts == ["Tax (8%) $8.00"]
+    assert res_real.fields["total"].signals.matched_token_texts == ["Total: €52.00"]
