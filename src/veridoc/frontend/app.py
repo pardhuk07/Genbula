@@ -3,8 +3,12 @@
 Owner: Member 3
 Backlog: M3-06
 
-Run locally with:
-    streamlit run src/veridoc/frontend/app.py
+Communicates with the local FastAPI backend (configured via the
+``LENSIFY_API_BASE_URL`` environment variable, default
+``http://127.0.0.1:8000``) so only one OCR/extraction pipeline runs in memory.
+
+Run the complete app with one command:
+    python run.py
 """
 
 from __future__ import annotations
@@ -12,10 +16,11 @@ from __future__ import annotations
 import base64
 import io
 import logging
-import tempfile
+import os
 from pathlib import Path
 from typing import Optional
 
+import httpx
 import pandas as pd
 import streamlit as st
 from PIL import Image, UnidentifiedImageError
@@ -23,11 +28,14 @@ from pydantic import ValidationError
 
 from veridoc.evaluation import build_field_summary_dataframe
 from veridoc.ingestion import SUPPORTED_EXTENSIONS
-from veridoc.pipeline import VeriDocPipeline
 from veridoc.schemas import ComparisonReport, ExecutionMode, PipelineResult
 
 logger = logging.getLogger(__name__)
 
+API_BASE_URL_ENV = "LENSIFY_API_BASE_URL"
+DEFAULT_API_BASE_URL = "http://127.0.0.1:8000"
+DEFAULT_HEALTH_TIMEOUT_SECONDS = 3.0
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 300.0
 LATEST_COMPARISON_PATH: Path = Path("data") / "outputs" / "comparison_report.json"
 
 _INLINE_MIME_TYPES: dict[str, str] = {
@@ -37,6 +45,129 @@ _INLINE_MIME_TYPES: dict[str, str] = {
     ".webp": "image/webp",
     ".gif": "image/gif",
 }
+
+
+class BackendAPIError(RuntimeError):
+    """Raised when the FastAPI backend returns an error or cannot be reached."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def get_api_base_url() -> str:
+    """Return the configured FastAPI backend base URL without trailing slash."""
+    raw = os.environ.get(API_BASE_URL_ENV, DEFAULT_API_BASE_URL).strip()
+    return (raw or DEFAULT_API_BASE_URL).rstrip("/")
+
+
+def _extract_error_detail(response: httpx.Response) -> str:
+    """Extract a readable error detail message from a FastAPI JSON response."""
+    try:
+        payload = response.json()
+        if isinstance(payload, dict) and payload.get("detail"):
+            return str(payload["detail"])
+    except ValueError:
+        pass
+    return f"Backend returned HTTP {response.status_code}."
+
+
+def check_backend_health(
+    api_base_url: Optional[str] = None,
+    timeout: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
+    transport: Optional[httpx.BaseTransport] = None,
+) -> tuple[bool, Optional[str]]:
+    """Query ``GET /health`` on the FastAPI backend.
+
+    Returns:
+        Tuple of ``(is_healthy, error_message)``.
+    """
+    base_url = (api_base_url or get_api_base_url()).rstrip("/")
+    try:
+        with httpx.Client(timeout=timeout, transport=transport) as client:
+            response = client.get(f"{base_url}/health")
+        if response.status_code == 200:
+            payload = response.json()
+            if isinstance(payload, dict) and payload.get("status") == "ok":
+                return True, None
+        return False, f"Backend health check failed (HTTP {response.status_code})."
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.debug("Backend health check failed for '%s': %s", base_url, exc)
+        return (
+            False,
+            f"Cannot reach FastAPI backend at `{base_url}`. Start the app with `python run.py`.",
+        )
+
+
+def extract_via_backend(
+    filename: str,
+    file_bytes: bytes,
+    mode: ExecutionMode = ExecutionMode.IMPROVED,
+    api_base_url: Optional[str] = None,
+    timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    transport: Optional[httpx.BaseTransport] = None,
+) -> PipelineResult:
+    """Send an uploaded document to ``POST /extract`` on the FastAPI backend."""
+    base_url = (api_base_url or get_api_base_url()).rstrip("/")
+    safe_name = Path(filename).name
+    try:
+        with httpx.Client(timeout=timeout, transport=transport) as client:
+            response = client.post(
+                f"{base_url}/extract",
+                params={"mode": ExecutionMode(mode).value},
+                files={"file": (safe_name, file_bytes)},
+            )
+    except httpx.HTTPError as exc:
+        logger.error("Request to POST /extract failed at '%s': %s", base_url, exc)
+        raise BackendAPIError(
+            f"Could not connect to FastAPI backend at {base_url}. "
+            "Ensure the backend is running (python run.py)."
+        ) from exc
+
+    if response.status_code != 200:
+        raise BackendAPIError(_extract_error_detail(response), status_code=response.status_code)
+
+    try:
+        return PipelineResult.model_validate(response.json())
+    except (ValueError, ValidationError) as exc:
+        logger.exception("Invalid PipelineResult received from POST /extract.")
+        raise BackendAPIError("Backend returned an invalid extraction response.") from exc
+
+
+def compare_via_backend(
+    filename: str,
+    file_bytes: bytes,
+    api_base_url: Optional[str] = None,
+    timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    transport: Optional[httpx.BaseTransport] = None,
+) -> tuple[PipelineResult, PipelineResult]:
+    """Send an uploaded document to ``POST /compare`` on the FastAPI backend."""
+    base_url = (api_base_url or get_api_base_url()).rstrip("/")
+    safe_name = Path(filename).name
+    try:
+        with httpx.Client(timeout=timeout, transport=transport) as client:
+            response = client.post(
+                f"{base_url}/compare",
+                files={"file": (safe_name, file_bytes)},
+            )
+    except httpx.HTTPError as exc:
+        logger.error("Request to POST /compare failed at '%s': %s", base_url, exc)
+        raise BackendAPIError(
+            f"Could not connect to FastAPI backend at {base_url}. "
+            "Ensure the backend is running (python run.py)."
+        ) from exc
+
+    if response.status_code != 200:
+        raise BackendAPIError(_extract_error_detail(response), status_code=response.status_code)
+
+    try:
+        payload = response.json()
+        baseline = PipelineResult.model_validate(payload["baseline"])
+        improved = PipelineResult.model_validate(payload["improved"])
+        return baseline, improved
+    except (KeyError, TypeError, ValueError, ValidationError) as exc:
+        logger.exception("Invalid compare response received from POST /compare.")
+        raise BackendAPIError("Backend returned an invalid comparison response.") from exc
 
 
 def _build_image_data_uri(filename: str, file_bytes: bytes) -> str:
@@ -65,21 +196,40 @@ def _build_image_data_uri(filename: str, file_bytes: bytes) -> str:
     return f"data:{mime_type};base64,{b64}"
 
 
-@st.cache_resource
-def get_pipeline() -> VeriDocPipeline:
-    """Return one cached VeriDocPipeline shared across both execution modes."""
-    return VeriDocPipeline()
-
-
 def load_latest_comparison(
     report_path: Path = LATEST_COMPARISON_PATH,
+    api_base_url: Optional[str] = None,
+    transport: Optional[httpx.BaseTransport] = None,
 ) -> tuple[Optional[ComparisonReport], Optional[str]]:
-    """Load the latest saved ComparisonReport JSON if available.
+    """Load the latest ``ComparisonReport`` from the FastAPI backend.
+
+    Queries ``GET /evaluation/latest`` first. If the backend cannot be reached,
+    falls back to reading ``report_path`` from disk when present.
 
     Returns:
-        Tuple of ``(report, error_message)``. When no report file exists yet,
+        Tuple of ``(report, error_message)``. When no report exists yet,
         returns ``(None, None)``.
     """
+    base_url = (api_base_url or get_api_base_url()).rstrip("/")
+    try:
+        with httpx.Client(timeout=DEFAULT_HEALTH_TIMEOUT_SECONDS, transport=transport) as client:
+            response = client.get(f"{base_url}/evaluation/latest")
+
+        if response.status_code == 404:
+            return None, None
+        if response.status_code == 200:
+            return ComparisonReport.model_validate(response.json()), None
+        return None, _extract_error_detail(response)
+    except ValidationError:
+        logger.exception("Invalid ComparisonReport received from GET /evaluation/latest.")
+        return None, "Saved evaluation report could not be loaded. Check server logs."
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.debug(
+            "Backend unreachable for /evaluation/latest (%s); checking local file '%s'.",
+            exc,
+            report_path,
+        )
+
     if not report_path.exists():
         return None, None
     try:
@@ -88,21 +238,6 @@ def load_latest_comparison(
     except (OSError, ValidationError):
         logger.exception("Failed to read or validate evaluation report at '%s'", report_path)
         return None, "Saved evaluation report could not be loaded. Check server logs."
-
-
-def _run_both_modes(
-    filename: str,
-    file_bytes: bytes,
-    pipeline: VeriDocPipeline,
-) -> tuple[PipelineResult, PipelineResult]:
-    """Save upload to a temporary directory, run both modes, and clean up."""
-    safe_name = Path(filename).name
-    with tempfile.TemporaryDirectory(prefix="veridoc_ui_") as tmp_dir:
-        tmp_path = Path(tmp_dir) / safe_name
-        tmp_path.write_bytes(file_bytes)
-        baseline = pipeline.run(tmp_path, mode=ExecutionMode.BASELINE)
-        improved = pipeline.run(tmp_path, mode=ExecutionMode.IMPROVED)
-        return baseline, improved
 
 
 def _render_result_column(title: str, result: PipelineResult) -> None:
@@ -148,10 +283,13 @@ def _render_result_column(title: str, result: PipelineResult) -> None:
             st.write("No text detected.")
 
 
-def _render_evaluation_section(report_path: Path = LATEST_COMPARISON_PATH) -> None:
+def _render_evaluation_section(
+    report_path: Path = LATEST_COMPARISON_PATH,
+    api_base_url: Optional[str] = None,
+) -> None:
     """Display the latest saved Baseline vs. Improved evaluation summary."""
     st.header("Latest Evaluation Summary")
-    report, error = load_latest_comparison(report_path)
+    report, error = load_latest_comparison(report_path, api_base_url=api_base_url)
 
     if error is not None:
         st.warning(error)
@@ -191,13 +329,20 @@ def _render_evaluation_section(report_path: Path = LATEST_COMPARISON_PATH) -> No
 
 
 def main() -> None:
-    """Render the Lensify Streamlit demo application."""
+    """Render the Lensify Streamlit demo application backed by FastAPI."""
     st.set_page_config(page_title="Lensify — Baseline vs. Improved", layout="wide")
     st.title("Lensify — Document Intelligence Engine")
     st.caption(
         "Compare Baseline (raw input) vs. Improved (OpenCV preprocessing) extraction "
         "using the exact same OCR engine and validation schema."
     )
+
+    api_base_url = get_api_base_url()
+    backend_ok, backend_err = check_backend_health(api_base_url)
+    if backend_ok:
+        st.caption(f"Backend connected: `{api_base_url}`")
+    else:
+        st.warning(backend_err or f"FastAPI backend unavailable at `{api_base_url}`.")
 
     st.header("Upload & Compare Document")
     allowed_types = sorted(ext.lstrip(".") for ext in SUPPORTED_EXTENSIONS)
@@ -224,31 +369,19 @@ def main() -> None:
                 st.error("Uploaded file is empty.")
             else:
                 try:
-                    pipeline = get_pipeline()
-                    with st.spinner("Running Baseline and Improved modes..."):
-                        baseline_res, improved_res = _run_both_modes(
+                    with st.spinner("Running Baseline and Improved modes via backend API..."):
+                        baseline_res, improved_res = compare_via_backend(
                             uploaded.name,
                             file_bytes,
-                            pipeline,
+                            api_base_url=api_base_url,
                         )
                     col_base, col_imp = st.columns(2)
                     with col_base:
                         _render_result_column("Baseline (No Preprocessing)", baseline_res)
                     with col_imp:
                         _render_result_column("Improved (OpenCV Preprocessing)", improved_res)
-                except NotImplementedError as exc:
-                    detail = str(exc).rstrip(".")
-                    st.warning(
-                        f"Pipeline modules are not ready yet: `{detail}`. "
-                        "No placeholder or fake results are shown."
-                    )
-                except ValueError:
-                    logger.warning(
-                        "Unreadable upload '%s' in Streamlit UI",
-                        uploaded.name,
-                        exc_info=True,
-                    )
-                    st.error("Uploaded image or PDF is corrupted or unreadable.")
+                except BackendAPIError as exc:
+                    st.error(str(exc))
                 except Exception:
                     logger.exception(
                         "Unexpected error while processing '%s' in Streamlit UI",
@@ -260,7 +393,7 @@ def main() -> None:
                     )
 
     st.divider()
-    _render_evaluation_section()
+    _render_evaluation_section(api_base_url=api_base_url)
 
 
 if __name__ == "__main__":
