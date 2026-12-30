@@ -436,13 +436,13 @@ def test_apptest_renders_all_four_sections_with_conflicts_confidence_and_validat
     headers = [h.value for h in at.header]
     assert headers == ["1. Invoice", "2. Confidence", "3. Validation", "4. Conflicts"]
 
-    # Invoice section: base fields [0], base items [1], imp fields [2] (imp has []).
-    # Confidence section: base conf [3], imp conf [4] (7 rows each).
-    assert len(at.dataframe) == 5
-    base_fields_df = at.dataframe[0].value
+    # Invoice section: unified extraction table [0], base items [1] (imp has []).
+    # Confidence section: base conf [2], imp conf [3] (7 rows each).
+    assert len(at.dataframe) == 4
+    extraction_df = at.dataframe[0].value
     base_items_df = at.dataframe[1].value
-    imp_fields_df = at.dataframe[2].value
-    assert list(base_fields_df["field"]) == [
+    assert list(extraction_df.columns) == ["Field", "Baseline", "Improved", "Status"]
+    assert list(extraction_df["Field"]) == [
         "merchant",
         "invoice_number",
         "date",
@@ -453,13 +453,19 @@ def test_apptest_renders_all_four_sections_with_conflicts_confidence_and_validat
     ]
     assert list(base_items_df.columns) == ["name", "quantity", "price"]
     assert len(base_items_df) == 2
-    assert imp_fields_df.loc[imp_fields_df["field"] == "invoice_number", "value"].iloc[0] == (
-        "null (missing)"
-    )
-    assert imp_fields_df.loc[imp_fields_df["field"] == "items", "value"].iloc[0] == "0 item(s)"
+    inv_row = extraction_df.loc[extraction_df["Field"] == "invoice_number"].iloc[0]
+    assert inv_row["Improved"] == "null (missing)"
+    assert "Missing" in inv_row["Status"]
+    items_row = extraction_df.loc[extraction_df["Field"] == "items"].iloc[0]
+    assert items_row["Improved"] == "0 item(s)"
+    assert "Missing" in items_row["Status"]
+    merchant_row = extraction_df.loc[extraction_df["Field"] == "merchant"].iloc[0]
+    assert "Changed" in merchant_row["Status"]
+    date_row = extraction_df.loc[extraction_df["Field"] == "date"].iloc[0]
+    assert "Match" in date_row["Status"]
 
     # Confidence tables cover all 7 fields with measurable signals.
-    conf_df = at.dataframe[3].value
+    conf_df = at.dataframe[2].value
     assert list(conf_df["field"]) == [
         "merchant",
         "invoice_number",
@@ -655,3 +661,84 @@ def test_apptest_main_loads_cleanly() -> None:
     assert [t.value for t in at.title] == ["Lensify — Document Intelligence Engine"]
     assert "Upload & Compare Document" in [h.value for h in at.header]
     assert "Latest Evaluation Summary" in [h.value for h in at.header]
+    sidebar_md = " ".join(m.value for m in at.sidebar.markdown)
+    for dead_anchor in ("#1-invoice", "#2-confidence", "#3-validation", "#4-conflicts"):
+        assert dead_anchor not in sidebar_md
+    assert "#upload-compare-document" in sidebar_md
+    assert "#comparison-results" in sidebar_md
+    assert "#latest-evaluation-summary" in sidebar_md
+
+
+def test_build_pdf_first_page_preview_valid_empty_and_corrupt() -> None:
+    import fitz
+
+    with fitz.open() as doc:
+        doc.new_page(width=200, height=100).insert_text((20, 40), "Page 1")
+        doc.new_page(width=200, height=100).insert_text((20, 40), "Page 2")
+        pdf_bytes = doc.tobytes()
+
+    data_uri, page_count = frontend_app._build_pdf_first_page_preview(pdf_bytes)
+    assert page_count == 2
+    assert data_uri.startswith("data:image/png;base64,")
+    decoded = base64.b64decode(data_uri.split(",", 1)[1])
+    assert decoded.startswith(b"\x89PNG\r\n\x1a\n")
+
+    with pytest.raises(ValueError, match="empty"):
+        frontend_app._build_pdf_first_page_preview(b"")
+    with pytest.raises(ValueError, match="corrupted"):
+        frontend_app._build_pdf_first_page_preview(b"not-a-pdf")
+
+
+def test_sync_upload_session_state_clears_on_change_and_removal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_state: dict[str, object] = {}
+    monkeypatch.setattr(frontend_app.st, "session_state", fake_state)
+
+    frontend_app._sync_upload_session_state("a.png", b"bytes-1")
+    fake_state[frontend_app._SESSION_COMPARISON_KEY] = "cmp-1"
+    fake_state[frontend_app._SESSION_ERROR_KEY] = ("error", "boom")
+
+    # Identical file preserves cached comparison and error state across reruns.
+    frontend_app._sync_upload_session_state("a.png", b"bytes-1")
+    assert fake_state[frontend_app._SESSION_COMPARISON_KEY] == "cmp-1"
+
+    # Different file clears cached comparison and error state.
+    frontend_app._sync_upload_session_state("b.png", b"bytes-2")
+    assert frontend_app._SESSION_COMPARISON_KEY not in fake_state
+    assert frontend_app._SESSION_ERROR_KEY not in fake_state
+
+    # Clearing the uploader clears all keys.
+    fake_state[frontend_app._SESSION_COMPARISON_KEY] = "cmp-2"
+    frontend_app._sync_upload_session_state(None, b"")
+    assert fake_state == {}
+
+
+def _render_tabbed_results_script() -> None:
+    """AppTest entrypoint rendering the summary strip and tabbed results."""
+    import streamlit as st
+
+    from veridoc.frontend import app as fe
+
+    fe._render_comparison_results(st.session_state["comparison"])
+
+
+def test_apptest_tabbed_results_and_summary_strip() -> None:
+    comparison = _build_sample_comparison(
+        with_confidence=True,
+        with_mismatch_and_conflicts=True,
+    )
+    at = AppTest.from_function(_render_tabbed_results_script, default_timeout=15)
+    at.session_state["comparison"] = comparison
+    at.run()
+
+    assert not at.exception
+    assert [t.label for t in at.tabs] == ["Extraction", "Confidence", "Validation", "Conflicts"]
+    all_md = " ".join(m.value for m in at.markdown)
+    assert "Conflicts" in all_md
+    assert "Validation Status" in all_md
+    assert "OCR Confidence" in all_md
+    assert "Processing Time" in all_md
+    assert "94.0%" in all_md
+    assert "87.0%" in all_md
+
