@@ -72,3 +72,26 @@
 | INT-03 | P1 | Tune preprocessing & Regex using evaluation failure analysis | M1, M2, M3 | INT-02 | Changes documented, re-evaluated on same frozen dataset | Updated accuracy report | TODO |
 | INT-04 | P1 | Rehearse Windows demo (FastAPI + Streamlit) end-to-end | All | M3-05, M3-06, INT-02 | Demo runs smoothly on target Windows machine with clear steps | Demo checklist verified | TODO |
 | INT-05 | P2 | Finalize documentation & submission summary | All | INT-02, INT-04 | `README.md`, `SPEC.md`, `BACKLOG.md` reflect final results & metrics | Up-to-date docs | TODO |
+
+---
+
+## 6. Week 2 — Member 1 (Image Quality & Preprocessing Reliability)
+
+| ID | Priority | Task | Dependencies | Acceptance Criteria | Expected Deliverable | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| M1-W2-01 | P0 | Propose shared `ImageQualityMetrics` contract (`blur_variance`, `skew_degrees`, `contrast_stddev`, `brightness_mean`) | M1-03 | Documented locally without modifying `schemas.py` or `interfaces.py` pending team approval | Proposal in `src/veridoc/image_quality.py` | DONE (contract promotion pending M2/M3 approval) |
+| M1-W2-02 | P0 | Implement `image_quality.py` (Laplacian blur, projection-profile skew, contrast stddev, brightness mean) | M1-W2-01 | Handles grayscale/BGR/BGRA, blank/sparse images (`skew_degrees=None`), invalid inputs; never mutates source | `src/veridoc/image_quality.py` | DONE |
+| M1-W2-03 | P0 | Support per-page (`IngestedDocument`/`IngestedPage`) and before/after preprocessing measurements | M1-W2-02 | Pages evaluated independently; reuses `preprocessing.py` without duplicating or rewriting it | `measure_page_quality`, `measure_document_quality`, `measure_preprocessing_quality` | DONE |
+| M1-W2-04 | P0 | Write unit tests for image-quality metrics and run Week 1 regression suite | M1-W2-02, M1-W2-03 | Covers sharp, blurred, rotated, low-contrast, bright, dark, blank, sparse, formats, invalid, multi-page & comparison | `tests/test_image_quality.py` (`185 passed` full suite) | DONE |
+| M1-W2-05 | P1 | Promote `ImageQualityMetrics` to `schemas.py` and wire `input_quality` into Member 2's `confidence.py` | M1-W2-01 | Approved by M1, M2, and M3; `SPEC.md` updated in same PR | Shared contract PR | TODO (awaiting team approval) |
+
+### Week 2 Member 1 Handoff Notes (for Member 2 `confidence.py`)
+- **Module:** `src/veridoc/image_quality.py` (reuses `to_grayscale`, `estimate_blur_score`, `estimate_skew_angle`, and `preprocess_image` from `src/veridoc/preprocessing.py` without changing Week 1 behavior).
+- **Available functions:** `measure_blur_variance`, `measure_skew_degrees`, `measure_contrast_stddev`, `measure_brightness_mean`, `measure_image_quality`, `measure_page_quality`, `measure_document_quality`, `compare_image_quality`, `measure_preprocessing_quality`.
+- **Metric semantics & limitations:**
+  - `blur_variance`: Laplacian variance of grayscale intensity (higher = sharper edges; `0.0` on blank/uniform images; inflated by noise, sharpening, or binarization — not directly comparable across raw vs. thresholded images and no universal threshold).
+  - `skew_degrees`: estimated tilt in degrees (`-45.0..45.0`, CCW-positive OpenCV convention; deskew correction = `-skew_degrees`; `None` when blank/sparse `< 50` foreground px or unestimable; bounded by `0.25°` fine sweep; assumes dominant horizontal text lines).
+  - `contrast_stddev`: global grayscale standard deviation (`0.0..~127.5`; does not localize faded ink inside shadows).
+  - `brightness_mean`: global mean grayscale intensity (`0.0..255.0`; bright paper and dark ink average together).
+- **No final confidence score is computed in Member 1's module** — raw physical signals are returned so Member 2 can normalize and combine them inside `confidence.py`.
+
