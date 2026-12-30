@@ -7,11 +7,14 @@ Backlog: M2-03, M2-04, M2-05, M2-08
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import math
 import re
 from typing import Any, Optional
 
 from veridoc.schemas import OCRResult
+
+logger = logging.getLogger(__name__)
 
 _CURRENCY_PREFIX = (
     r"(?:₹|Rs\.?|INR|USD|EUR|GBP|CAD|AUD|\$|€|£|<|E(?=\d+[.,]\d{2}\b))"
@@ -174,6 +177,7 @@ _STANDALONE_AMOUNT_RE = re.compile(
     rf"^\s*(?:(?P<curr_pre>{_CURRENCY_PREFIX})\s*)?(?P<amount>{_AMOUNT_CORE})"
     rf"(?!\s*%)(?:\s*(?P<curr_post>{_CURRENCY_PREFIX}))?[:.,;]*\s*$"
 )
+_TRAILING_COLON_DECIMAL_RE = re.compile(r"^(\d+):(\d{2})$")
 _COLUMN_HEADER_ROLES: dict[str, str] = {
     "item": "name",
     "items": "name",
@@ -540,7 +544,6 @@ _CONTINUATION_LINE_RE = re.compile(
 _ITEM_CODE_PREFIX_RE = re.compile(r"^[A-Z]{1,4}-\d{2,6}\s+", re.IGNORECASE)
 _LEADING_QTY_PREFIX_RE = re.compile(r"^(?P<qty>\d+(?:\.\d+)?)\s*[xX×]\s+(?P<name>.+)$")
 _CURRENCY_ONLY_NAME_RE = re.compile(r"^(?:rs|inr|usd|eur|gbp|subtotal|total)$", re.IGNORECASE)
-_TRAILING_COLON_DECIMAL_RE = re.compile(r"^(\d+):(\d{2})$")
 
 
 def _clean_item_name(raw_name: str) -> Optional[str]:
@@ -574,6 +577,7 @@ def _parse_quantity(raw_qty: str) -> Optional[float]:
 
 def _parse_item_line(line: str) -> Optional[dict[str, Any]]:
     """Attempt to parse a single receipt line into {name, quantity, price}."""
+    line = _ITEM_CODE_PREFIX_RE.sub("", line.strip())
     if _DIVIDER_RE.match(line) or _ITEM_EXCLUDE_RE.search(line):
         return None
     if _ISO_DATE_RE.search(line) or _DMY_DATE_RE.search(line):
@@ -680,6 +684,97 @@ def _extract_columnar_items(lines: list[str]) -> Optional[list[dict[str, Any]]]:
     return items if items else None
 
 
+def _reconstruct_rows_from_tokens(ocr_result: Optional[OCRResult]) -> Optional[list[str]]:
+    """Group OCR tokens with bounding boxes into left-to-right visual rows.
+
+    Returns None when ocr_result is missing or tokens lack valid 2D bboxes,
+    allowing callers to fall back to raw line order.
+    """
+    if ocr_result is None or not ocr_result.tokens:
+        return None
+
+    positioned: list[tuple[float, float, float, str]] = []
+    heights: list[float] = []
+    for token in ocr_result.tokens:
+        text = token.text.strip()
+        if not text:
+            continue
+        if not token.bbox or len(token.bbox) < 2:
+            return None
+        ys = [pt[1] for pt in token.bbox]
+        xs = [pt[0] for pt in token.bbox]
+        y_center = (min(ys) + max(ys)) / 2.0
+        height = max(1.0, max(ys) - min(ys))
+        positioned.append((y_center, min(xs), height, text))
+        heights.append(height)
+
+    if not positioned:
+        return None
+
+    heights.sort()
+    median_height = heights[len(heights) // 2]
+    row_threshold = max(6.0, median_height * 0.6)
+
+    positioned.sort(key=lambda item: (item[0], item[1]))
+    rows: list[list[tuple[float, float, str]]] = []
+    row_centers: list[float] = []
+
+    for y_center, x_min, _, text in positioned:
+        if rows and abs(y_center - row_centers[-1]) <= row_threshold:
+            rows[-1].append((x_min, y_center, text))
+            row_centers[-1] = sum(entry[1] for entry in rows[-1]) / len(rows[-1])
+        else:
+            rows.append([(x_min, y_center, text)])
+            row_centers.append(y_center)
+
+    reconstructed: list[str] = []
+    for row in rows:
+        row.sort(key=lambda entry: entry[0])
+        reconstructed.append("  ".join(entry[2] for entry in row))
+    return reconstructed
+
+
+def _collect_diagnostics(
+    lines: list[str],
+    extracted: dict[str, Any],
+) -> list[str]:
+    """Collect human-readable reasons for missing or ambiguous fields."""
+    notes: list[str] = []
+    for field_name in ("merchant", "invoice_number", "date", "subtotal", "tax", "total"):
+        if extracted.get(field_name) is None:
+            notes.append(f"Missing '{field_name}': no reliable match found.")
+    if not extracted.get("items"):
+        notes.append("Missing 'items': no reliable line items matched.")
+
+    # Flag ambiguous numeric dates where both day and month are <= 12.
+    for line in lines:
+        match = _DMY_DATE_RE.search(line)
+        if match:
+            first, second = int(match.group("a")), int(match.group("b"))
+            if first != second and first <= 12 and second <= 12:
+                notes.append(
+                    f"Ambiguous date '{match.group(0)}': interpreted as DD/MM."
+                )
+                break
+
+    # Flag multiple distinct total candidates.
+    distinct_totals: set[float] = set()
+    for line in lines:
+        if _TOTAL_EXCLUDE_RE.search(line):
+            continue
+        for pattern in _STRONG_TOTAL_PATTERNS + _GENERIC_TOTAL_PATTERNS:
+            match = pattern.search(line)
+            if match:
+                val = _parse_amount(match.group("amount"))
+                if val is not None:
+                    distinct_totals.add(val)
+    if len(distinct_totals) > 1:
+        notes.append(
+            f"Ambiguous 'total': multiple distinct candidates found ({sorted(distinct_totals)})."
+        )
+    return notes
+
+
 def extract_items(lines: list[str]) -> list[dict[str, Any]]:
     """Extract ordered line items ({name, quantity, price}) from OCR lines."""
     columnar = _extract_columnar_items(lines)
@@ -694,6 +789,22 @@ def extract_items(lines: list[str]) -> list[dict[str, Any]]:
         if _DIVIDER_RE.match(line):
             idx += 1
             continue
+
+        # Handle multi-line item descriptions: two name-only lines followed by qty/price.
+        if (
+            idx + 2 < len(lines)
+            and _parse_item_line(line) is None
+            and _is_likely_item_name_only(line)
+            and _parse_item_line(lines[idx + 1].strip()) is None
+            and _is_likely_item_name_only(lines[idx + 1].strip())
+            and _CONTINUATION_LINE_RE.match(lines[idx + 2].strip())
+        ):
+            combined_desc = f"{line} {lines[idx + 1].strip()} {lines[idx + 2].strip()}"
+            parsed_desc = _parse_item_line(combined_desc)
+            if parsed_desc is not None:
+                items.append(parsed_desc)
+                idx += 3
+                continue
 
         # Handle OCR line breaks: item name on one line, qty/price on the next.
         if (
@@ -723,55 +834,47 @@ def extract_items(lines: list[str]) -> list[dict[str, Any]]:
     return items
 
 
-def _reconstruct_rows_from_tokens(ocr_result: Optional[OCRResult]) -> Optional[list[str]]:
-    """Group OCR tokens with bounding boxes into left-to-right visual rows.
+def extract_fields_with_diagnostics(
+    ocr_text: str,
+    ocr_result: Optional[OCRResult] = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Extract the 7-field dictionary alongside non-contract diagnostic notes."""
+    source_text = ocr_text if ocr_text.strip() else (ocr_result.raw_text if ocr_result else "")
+    raw_lines = _clean_lines(source_text)
+    if not raw_lines:
+        empty = {
+            "merchant": None,
+            "invoice_number": None,
+            "date": None,
+            "items": [],
+            "subtotal": None,
+            "tax": None,
+            "total": None,
+        }
+        return empty, ["Empty OCR text: all fields missing."]
 
-    Returns None when ocr_result is missing or tokens lack valid 2D bboxes,
-    allowing callers to fall back to raw line order.
-    """
-    if ocr_result is None or not ocr_result.tokens:
-        return None
+    # Prefer raw line order when it already forms a clean header-guided 3-line table
+    # (prevents tilted/skewed bbox row clustering from shifting rows across columns).
+    if _extract_columnar_items(raw_lines) is not None:
+        lines = raw_lines
+    else:
+        reconstructed = _reconstruct_rows_from_tokens(ocr_result)
+        lines = reconstructed if reconstructed is not None else raw_lines
 
-    positioned: list[tuple[float, float, float, str]] = []
-    heights: list[float] = []
-    for token in ocr_result.tokens:
-        text = token.text.strip()
-        if not text:
-            continue
-        if not token.bbox or len(token.bbox) < 2:
-            return None
-        ys = [pt[1] for pt in token.bbox]
-        xs = [pt[0] for pt in token.bbox]
-        y_center = (min(ys) + max(ys)) / 2.0
-        height = max(1.0, max(ys) - min(ys))
-        x_min = min(xs)
-        positioned.append((y_center, x_min, height, text))
-        heights.append(height)
-
-    if not positioned:
-        return None
-
-    heights.sort()
-    median_height = heights[len(heights) // 2]
-    row_threshold = max(6.0, median_height * 0.6)
-
-    positioned.sort(key=lambda item: (item[0], item[1]))
-    rows: list[list[tuple[float, float, str]]] = []
-    row_centers: list[float] = []
-
-    for y_center, x_min, _, text in positioned:
-        if rows and abs(y_center - row_centers[-1]) <= row_threshold:
-            rows[-1].append((x_min, y_center, text))
-            row_centers[-1] = sum(entry[1] for entry in rows[-1]) / len(rows[-1])
-        else:
-            rows.append([(x_min, y_center, text)])
-            row_centers.append(y_center)
-
-    reconstructed: list[str] = []
-    for row in rows:
-        row.sort(key=lambda entry: entry[0])
-        reconstructed.append("  ".join(entry[2] for entry in row))
-    return reconstructed
+    text_for_id = "\n".join(lines)
+    extracted = {
+        "merchant": extract_merchant(raw_lines),
+        "invoice_number": extract_invoice_number(text_for_id),
+        "date": extract_date(lines),
+        "items": extract_items(lines),
+        "subtotal": extract_subtotal(lines),
+        "tax": extract_tax(lines),
+        "total": extract_total(lines),
+    }
+    diagnostics = _collect_diagnostics(lines, extracted)
+    for note in diagnostics:
+        logger.debug("Extraction diagnostic: %s", note)
+    return extracted, diagnostics
 
 
 def extract_fields(
@@ -788,36 +891,7 @@ def extract_fields(
         ocr_result: Optional OCRResult with bounding boxes and confidences.
 
     Returns:
-        Dictionary matching ExtractedDocument field names.
+        Dictionary matching the seven ExtractedDocument field names.
     """
-    source_text = ocr_text if ocr_text.strip() else (ocr_result.raw_text if ocr_result else "")
-    raw_lines = _clean_lines(source_text)
-    if not raw_lines:
-        return {
-            "merchant": None,
-            "invoice_number": None,
-            "date": None,
-            "items": [],
-            "subtotal": None,
-            "tax": None,
-            "total": None,
-        }
-
-    # Prefer raw line order when it already forms a clean header-guided 3-line table
-    # (prevents tilted/skewed bbox row clustering from shifting rows across columns).
-    if _extract_columnar_items(raw_lines) is not None:
-        lines = raw_lines
-    else:
-        reconstructed = _reconstruct_rows_from_tokens(ocr_result)
-        lines = reconstructed if reconstructed is not None else raw_lines
-
-    text_for_id = "\n".join(lines)
-    return {
-        "merchant": extract_merchant(raw_lines),
-        "invoice_number": extract_invoice_number(text_for_id),
-        "date": extract_date(lines),
-        "items": extract_items(lines),
-        "subtotal": extract_subtotal(lines),
-        "tax": extract_tax(lines),
-        "total": extract_total(lines),
-    }
+    extracted, _ = extract_fields_with_diagnostics(ocr_text, ocr_result=ocr_result)
+    return extracted

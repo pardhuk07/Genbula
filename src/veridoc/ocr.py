@@ -10,6 +10,7 @@ OCREngine configuration (see AGENTS.md Section 1.7).
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Optional
 
 from veridoc.schemas import OCRResult, OCRToken
@@ -76,31 +77,68 @@ class OCREngine:
             engine_version=DEFAULT_ENGINE_VERSION,
         )
 
-    def _parse_paddle_output(self, raw_output: Any) -> list[OCRToken]:
-        """Parse PaddleOCR 2.x output lines into normalized OCRToken items."""
-        if not raw_output:
+    def _parse_bbox(self, raw_bbox: Any) -> list[list[float]]:
+        """Normalize a PaddleOCR polygon while preserving original coordinates."""
+        if not isinstance(raw_bbox, (list, tuple)):
+            if raw_bbox is not None:
+                logger.warning("Ignoring non-sequence PaddleOCR bbox: %r", raw_bbox)
             return []
 
-        lines = raw_output[0] if isinstance(raw_output, list) else []
-        if not lines:
+        bbox: list[list[float]] = []
+        for pt in raw_bbox:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                logger.warning("Skipping malformed PaddleOCR bbox point: %r", pt)
+                return []
+            x, y = float(pt[0]), float(pt[1])
+            if not (math.isfinite(x) and math.isfinite(y)):
+                logger.warning("Skipping non-finite PaddleOCR bbox point: %r", pt)
+                return []
+            bbox.append([x, y])
+        return bbox
+
+    def _parse_confidence(self, conf_raw: Any) -> Optional[float]:
+        """Parse and clamp a recognition confidence value to [0.0, 1.0]."""
+        if isinstance(conf_raw, bool):
+            return None
+        value = float(conf_raw)
+        if not math.isfinite(value):
+            return None
+        return max(0.0, min(1.0, value))
+
+    def _parse_paddle_output(self, raw_output: Any) -> list[OCRToken]:
+        """Parse PaddleOCR 2.x output lines into normalized OCRToken items."""
+        if not isinstance(raw_output, (list, tuple)) or not raw_output:
+            if raw_output not in (None, [], ()):
+                logger.warning("Ignoring unexpected PaddleOCR output type: %r", type(raw_output).__name__)
+            return []
+
+        lines = raw_output[0]
+        if not isinstance(lines, (list, tuple)) or not lines:
+            if lines not in (None, [], ()):
+                logger.warning("Ignoring unexpected PaddleOCR page output type: %r", type(lines).__name__)
             return []
 
         tokens: list[OCRToken] = []
         for entry in lines:
-            if not entry or len(entry) != 2:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
                 logger.warning("Skipping malformed PaddleOCR entry: %r", entry)
                 continue
             raw_bbox, text_info = entry
-            if not text_info or len(text_info) != 2:
+            if not isinstance(text_info, (list, tuple)) or len(text_info) != 2:
                 logger.warning("Skipping malformed PaddleOCR text info: %r", text_info)
                 continue
             text_raw, conf_raw = text_info
+            if text_raw is None:
+                continue
             text = str(text_raw).strip()
             if not text:
                 continue
             try:
-                confidence = max(0.0, min(1.0, float(conf_raw)))
-                bbox = [[float(pt[0]), float(pt[1])] for pt in (raw_bbox or [])]
+                confidence = self._parse_confidence(conf_raw)
+                if confidence is None:
+                    logger.warning("Skipping PaddleOCR entry with invalid confidence: %r", entry)
+                    continue
+                bbox = self._parse_bbox(raw_bbox)
             except (TypeError, ValueError, IndexError):
                 logger.warning("Skipping PaddleOCR entry with invalid values: %r", entry)
                 continue

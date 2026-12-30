@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from veridoc.extraction import extract_date, extract_fields, extract_items
-from veridoc.schemas import OCRResult
+from veridoc.extraction import (
+    extract_date,
+    extract_fields,
+    extract_fields_with_diagnostics,
+    extract_items,
+)
+from veridoc.schemas import OCRResult, OCRToken
 
 
 def test_extract_fields_indian_receipt() -> None:
@@ -269,7 +274,9 @@ def test_column_first_reversed_ocr_layout_extracts_items_and_totals() -> None:
         "Freshly baked daily.\n"
     )
     result = extract_fields(text)
-
+    assert set(result.keys()) == {
+        "merchant", "invoice_number", "date", "items", "subtotal", "tax", "total"
+    }
     assert result["merchant"] == "GOLDEN CRUST BAKERY"
     assert result["invoice_number"] == "GC-2026-082"
     assert result["date"] == "2026-10-22"
@@ -424,3 +431,51 @@ def test_normalizes_nbsp_and_soft_hyphens_from_pdf_text() -> None:
     assert result["subtotal"] == 96.0
     assert result["tax"] == 17.28
     assert result["total"] == 113.28
+
+
+def test_bbox_row_reconstruction_and_leading_qty_and_sku_cleanup() -> None:
+    tokens = [
+        OCRToken(text="CityCare Pharmacy", confidence=0.98, bbox=[[10, 10], [200, 10], [200, 30], [10, 30]]),
+        OCRToken(text="Ref: CC-9914", confidence=0.95, bbox=[[10, 40], [140, 40], [140, 60], [10, 60]]),
+        OCRToken(text="Rs. 240.00", confidence=0.96, bbox=[[300, 80], [380, 80], [380, 100], [300, 100]]),
+        OCRToken(text="PH-104 Vitamin D3", confidence=0.94, bbox=[[10, 80], [200, 80], [200, 100], [10, 100]]),
+        OCRToken(text="1", confidence=0.97, bbox=[[240, 80], [255, 80], [255, 100], [240, 100]]),
+        OCRToken(text="2x Cappuccino", confidence=0.95, bbox=[[10, 115], [160, 115], [160, 135], [10, 135]]),
+        OCRToken(text="7.60", confidence=0.95, bbox=[[300, 115], [360, 115], [360, 135], [300, 135]]),
+        OCRToken(text="Total:", confidence=0.97, bbox=[[10, 150], [80, 150], [80, 170], [10, 170]]),
+        OCRToken(text="Rs. 247.60", confidence=0.96, bbox=[[300, 150], [380, 150], [380, 170], [300, 170]]),
+    ]
+    ocr_result = OCRResult(page_number=1, raw_text="\n".join(t.text for t in tokens), tokens=tokens)
+    result = extract_fields(ocr_result.raw_text, ocr_result=ocr_result)
+
+    assert result["merchant"] == "CityCare Pharmacy"
+    assert result["invoice_number"] == "CC-9914"
+    assert result["items"] == [
+        {"name": "Vitamin D3", "quantity": 1.0, "price": 240.0},
+        {"name": "Cappuccino", "quantity": 2.0, "price": 7.6},
+    ]
+    assert result["total"] == 247.6
+
+
+def test_multiline_description_and_diagnostics_for_ambiguous_values() -> None:
+    text = (
+        "Harbor Market\n"
+        "Date: 04/05/2026\n"
+        "Organic Cold Pressed\n"
+        "Olive Oil\n"
+        "2 x 15.00 30.00\n"
+        "Total: 30.00\n"
+        "Grand Total: 32.00\n"
+    )
+    extracted, diagnostics = extract_fields_with_diagnostics(text)
+    assert set(extracted.keys()) == {
+        "merchant", "invoice_number", "date", "items", "subtotal", "tax", "total"
+    }
+    assert extracted["items"] == [
+        {"name": "Organic Cold Pressed Olive Oil", "quantity": 2.0, "price": 30.0}
+    ]
+    # Strong label 'Grand Total' wins over generic 'Total'.
+    assert extracted["total"] == 32.0
+    assert any("Ambiguous date" in note for note in diagnostics)
+    assert any("Ambiguous 'total'" in note for note in diagnostics)
+    assert any("Missing 'invoice_number'" in note for note in diagnostics)
