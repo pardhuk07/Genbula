@@ -297,3 +297,31 @@ def test_preprocessing_quality_comparison_does_not_mutate_original() -> None:
     # Explicit compare_image_quality helper validates page_number >= 1.
     with pytest.raises(ValueError, match="page_number"):
         compare_image_quality(original_copy, processed, page_number=0)
+
+
+def test_package_import_and_raw_metric_contract() -> None:
+    import importlib
+
+    module = importlib.import_module("veridoc.image_quality")
+    expected_public = {
+        "ImageQualityMetrics",
+        "PageImageQuality",
+        "PageQualityComparison",
+        "measure_blur_variance",
+        "measure_skew_degrees",
+        "measure_contrast_stddev",
+        "measure_brightness_mean",
+        "measure_image_quality",
+        "measure_page_quality",
+        "measure_document_quality",
+        "compare_image_quality",
+        "measure_preprocessing_quality",
+    }
+    for symbol in expected_public:
+        assert hasattr(module, symbol), f"Missing public symbol: {symbol}"
+
+    # Blank image marks unestimable skew explicitly as None (never coerced to 0.0).
+    blank = np.full((200, 200), 255, dtype=np.uint8)
+    metrics = module.measure_image_quality(blank)
+    assert metrics.skew_degrees is None
+    assert "confidence" not in metrics.to_core_dict()
