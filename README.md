@@ -69,17 +69,23 @@ To skip slow tests requiring downloaded PaddleOCR weights:
 pytest -m "not ocr"
 ```
 
-### 4. Run the FastAPI backend *(after M3-05 is implemented)*
+### 4. Run the FastAPI backend
 ```powershell
 uvicorn veridoc.api.app:app --reload --host 127.0.0.1 --port 8000
 ```
 Interactive API docs: `http://127.0.0.1:8000/docs`
 
-### 5. Run the Streamlit demo UI *(after M3-06 is implemented)*
+### 5. Run the Streamlit demo UI
 In a second PowerShell terminal (with `.venv` activated):
 ```powershell
 streamlit run src/veridoc/frontend/app.py
 ```
+
+### 6. Run the batch evaluator (30 samples)
+```powershell
+python -m veridoc.evaluation
+```
+Writes `evaluation_baseline.json`, `evaluation_improved.json`, `comparison_report.json`, `field_summary.csv`, `reliability_report.json`, and `per_document_diagnostics.json` to `data/outputs/`.
 
 ---
 
@@ -99,4 +105,4 @@ Missing fields are always represented as `null` or `[]`—never fabricated.
 
 ## Current Status
 
-Project documentation, architecture, shared Pydantic schemas, module interfaces, placeholder modules, and initial pytest structure are scaffolded. See [BACKLOG.md](BACKLOG.md) for next assigned tasks per member.
+Core pipeline, OpenCV preprocessing, PaddleOCR/Regex/validation, 30 labelled fictional samples (`10` clean, `10` noisy, `10` difficult), conflict detection, ground-truth-free confidence scoring, batch evaluation + reliability + per-document diagnostics, FastAPI backend, and Streamlit demo UI are implemented on `member-3`. Latest automated test and evaluation outcomes are tracked in [BACKLOG.md](BACKLOG.md), [CHECKS.md](CHECKS.md), and [docs/RESULTS.md](docs/RESULTS.md). Live Chrome visual verification and independent teammate buddy checks remain pending.

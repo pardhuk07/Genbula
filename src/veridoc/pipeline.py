@@ -27,7 +27,11 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from pydantic import BaseModel
+
 from veridoc import extraction, ingestion, preprocessing, validation
+from veridoc.confidence import DocumentConfidence, score_document_confidence
+from veridoc.conflict_detection import ConflictReport, detect_conflicts
 from veridoc.interfaces import (
     DocumentLoader,
     FieldExtractor,
@@ -46,6 +50,16 @@ from veridoc.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class PipelineComparisonResult(BaseModel):
+    """Side-by-side Baseline/Improved run results, conflicts, and confidence."""
+
+    baseline: PipelineResult
+    improved: PipelineResult
+    conflicts: ConflictReport
+    baseline_confidence: Optional[DocumentConfidence] = None
+    improved_confidence: Optional[DocumentConfidence] = None
 
 
 def _merge_ocr_results(results: list[OCRResult]) -> tuple[str, OCRResult, float]:
@@ -124,30 +138,12 @@ class VeriDocPipeline:
             self._ocr_engine = OCREngine()
         return self._ocr_engine
 
-    def run(
+    def _run_with_ocr_results(
         self,
         file_path: Path,
         mode: ExecutionMode = ExecutionMode.BASELINE,
-    ) -> PipelineResult:
-        """Process a single invoice/receipt in the requested execution mode.
-
-        Both modes reuse the exact same OCR engine instance, extraction logic,
-        and validation logic. ``processing_time_ms`` is measured identically
-        around document loading, optional preprocessing, OCR, extraction, and
-        validation.
-
-        Args:
-            file_path: Path to the input image or PDF file.
-            mode: ExecutionMode.BASELINE or ExecutionMode.IMPROVED.
-
-        Returns:
-            PipelineResult containing extracted JSON, metadata, and warnings.
-
-        Raises:
-            FileNotFoundError: Propagated if the loader cannot find the file.
-            ValueError: If mode is invalid, no pages were loaded, or a page
-                image is missing.
-        """
+    ) -> tuple[PipelineResult, list[OCRResult]]:
+        """Execute one mode and return both ``PipelineResult`` and per-page OCR."""
         path = Path(file_path)
         exec_mode = ExecutionMode(mode)
 
@@ -215,7 +211,7 @@ class VeriDocPipeline:
             elapsed_ms,
         )
 
-        return PipelineResult(
+        result = PipelineResult(
             document_id=path.stem,
             source_filename=path.name,
             mode=exec_mode,
@@ -228,4 +224,78 @@ class VeriDocPipeline:
             processing_time_ms=elapsed_ms,
             preprocessing_applied=preprocessing_applied,
             raw_text=combined_text,
+        )
+        return result, ocr_results
+
+    def run(
+        self,
+        file_path: Path,
+        mode: ExecutionMode = ExecutionMode.BASELINE,
+    ) -> PipelineResult:
+        """Process a single invoice/receipt in the requested execution mode.
+
+        Both modes reuse the exact same OCR engine instance, extraction logic,
+        and validation logic. ``processing_time_ms`` is measured identically
+        around document loading, optional preprocessing, OCR, extraction, and
+        validation.
+
+        Args:
+            file_path: Path to the input image or PDF file.
+            mode: ExecutionMode.BASELINE or ExecutionMode.IMPROVED.
+
+        Returns:
+            PipelineResult containing extracted JSON, metadata, and warnings.
+
+        Raises:
+            FileNotFoundError: Propagated if the loader cannot find the file.
+            ValueError: If mode is invalid, no pages were loaded, or a page
+                image is missing.
+        """
+        result, _ = self._run_with_ocr_results(file_path, mode=mode)
+        return result
+
+    def compare(self, file_path: Path) -> PipelineComparisonResult:
+        """Run both Baseline and Improved modes and detect field conflicts.
+
+        Uses the exact same OCR engine instance, extractor, and validator for
+        both modes, and passes per-page ``OCRResult`` lists to
+        ``detect_conflicts`` so evidence includes exact page numbers.
+
+        Args:
+            file_path: Path to the input image or PDF file.
+
+        Returns:
+            PipelineComparisonResult containing both ``PipelineResult`` objects
+            and the resulting ``ConflictReport``.
+        """
+        baseline_res, baseline_ocr = self._run_with_ocr_results(
+            file_path,
+            mode=ExecutionMode.BASELINE,
+        )
+        improved_res, improved_ocr = self._run_with_ocr_results(
+            file_path,
+            mode=ExecutionMode.IMPROVED,
+        )
+        conflicts = detect_conflicts(
+            baseline_res,
+            improved_res,
+            baseline_ocr_results=baseline_ocr,
+            improved_ocr_results=improved_ocr,
+        )
+        baseline_confidence = score_document_confidence(
+            baseline_res.extracted,
+            ocr_results=baseline_ocr,
+            warnings=baseline_res.warnings,
+        )
+        improved_confidence = score_document_confidence(
+            improved_res.extracted,
+            ocr_results=improved_ocr,
+            warnings=improved_res.warnings,
+        )
+        return PipelineComparisonResult(
+            baseline=baseline_res,
+            improved=improved_res,
+            conflicts=conflicts,
+            baseline_confidence=baseline_confidence,
+            improved_confidence=improved_confidence,
         )

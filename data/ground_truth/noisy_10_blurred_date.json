@@ -1,0 +1,25 @@
+{
+  "merchant": "Silverline Pet Supplies",
+  "invoice_number": "SPS-2026-1009",
+  "date": null,
+  "items": [
+    {
+      "name": "Dry Kibble Bag 2kg",
+      "quantity": 1.0,
+      "price": 24.0
+    },
+    {
+      "name": "Chew Rope Toy",
+      "quantity": 2.0,
+      "price": 14.0
+    },
+    {
+      "name": "Ceramic Food Bowl",
+      "quantity": 1.0,
+      "price": 12.0
+    }
+  ],
+  "subtotal": 50.0,
+  "tax": 4.0,
+  "total": 54.0
+}

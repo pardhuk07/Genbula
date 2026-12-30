@@ -21,6 +21,8 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFi
 from pydantic import BaseModel, ValidationError
 
 from veridoc import __version__
+from veridoc.confidence import DocumentConfidence
+from veridoc.conflict_detection import ConflictReport
 from veridoc.ingestion import SUPPORTED_EXTENSIONS
 from veridoc.interfaces import PipelineProtocol
 from veridoc.pipeline import VeriDocPipeline
@@ -34,10 +36,13 @@ _pipeline_instance: Optional[VeriDocPipeline] = None
 
 
 class CompareResponse(BaseModel):
-    """Response model for POST /compare containing both execution modes."""
+    """Response model for POST /compare with conflicts and confidence."""
 
     baseline: PipelineResult
     improved: PipelineResult
+    conflicts: ConflictReport
+    baseline_confidence: Optional[DocumentConfidence] = None
+    improved_confidence: Optional[DocumentConfidence] = None
 
 
 app = FastAPI(
@@ -169,10 +174,12 @@ def extract_document(
 @app.post("/compare", response_model=CompareResponse)
 def compare_document(
     file: UploadFile = File(...),
-    pipeline: PipelineProtocol = Depends(get_pipeline),
+    pipeline: VeriDocPipeline = Depends(get_pipeline),
 ) -> CompareResponse:
     """Run both Baseline and Improved modes on the same uploaded document.
 
+    Uses ``pipeline.compare()`` so each mode executes once, returning both
+    mode results alongside conflict detection and per-field confidence.
     Temporary upload files are always removed when the request finishes.
     """
     safe_name, content = _validate_and_read_upload(file)
@@ -181,9 +188,14 @@ def compare_document(
         tmp_path = Path(tmp_dir) / safe_name
         tmp_path.write_bytes(content)
         try:
-            baseline_result = pipeline.run(tmp_path, mode=ExecutionMode.BASELINE)
-            improved_result = pipeline.run(tmp_path, mode=ExecutionMode.IMPROVED)
-            return CompareResponse(baseline=baseline_result, improved=improved_result)
+            comparison = pipeline.compare(tmp_path)
+            return CompareResponse(
+                baseline=comparison.baseline,
+                improved=comparison.improved,
+                conflicts=comparison.conflicts,
+                baseline_confidence=comparison.baseline_confidence,
+                improved_confidence=comparison.improved_confidence,
+            )
         except ValueError:
             logger.warning(
                 "Unreadable upload '%s' during compare at temp path '%s'",

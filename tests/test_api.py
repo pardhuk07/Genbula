@@ -11,21 +11,75 @@ from fastapi.testclient import TestClient
 
 from veridoc import __version__
 from veridoc.api.app import app, get_evaluation_report_path, get_pipeline
+from veridoc.confidence import DocumentConfidence, score_document_confidence
+from veridoc.conflict_detection import ConflictReport, detect_conflicts
 from veridoc.evaluation import compare_modes, evaluate_mode
+from veridoc.pipeline import PipelineComparisonResult
 from veridoc.schemas import (
     ExecutionMode,
     ExtractedDocument,
     InputType,
+    OCRResult,
+    OCRToken,
     PipelineResult,
 )
 
 
 class FakePipeline:
-    """Mock pipeline recording temp paths and optionally raising errors."""
+    """Mock pipeline recording temp paths, compare calls, and optional errors."""
 
-    def __init__(self, exc: Optional[Exception] = None) -> None:
+    def __init__(
+        self,
+        exc: Optional[Exception] = None,
+        improved_total: float = 25.0,
+        improved_merchant: str = "FreshMart",
+    ) -> None:
         self.exc = exc
+        self.improved_total = improved_total
+        self.improved_merchant = improved_merchant
         self.calls: list[tuple[Path, ExecutionMode]] = []
+        self.compare_calls: int = 0
+
+    def _build_ocr_and_result(
+        self,
+        file_path: Path,
+        mode: ExecutionMode,
+    ) -> tuple[PipelineResult, list[OCRResult]]:
+        input_type = InputType.PDF if file_path.suffix.lower() == ".pdf" else InputType.IMAGE
+        steps = ["grayscale", "denoise"] if mode == ExecutionMode.IMPROVED else []
+        merchant = self.improved_merchant if mode == ExecutionMode.IMPROVED else "FreshMart"
+        total = self.improved_total if mode == ExecutionMode.IMPROVED else 25.0
+        mean_conf = 0.92 if mode == ExecutionMode.IMPROVED else 0.78
+        raw_text = f"{merchant}\nTotal {total:.2f}"
+        ocr = OCRResult(
+            page_number=1,
+            raw_text=raw_text,
+            tokens=[
+                OCRToken(text=merchant, confidence=mean_conf, bbox=[[0, 0], [50, 0], [50, 12], [0, 12]]),
+                OCRToken(
+                    text=f"Total {total:.2f}",
+                    confidence=mean_conf,
+                    bbox=[[0, 20], [50, 20], [50, 32], [0, 32]],
+                ),
+            ],
+            mean_confidence=mean_conf,
+            engine_version="fake",
+        )
+        result = PipelineResult(
+            document_id=file_path.stem,
+            source_filename=file_path.name,
+            mode=mode,
+            input_type=input_type,
+            page_count=1,
+            ocr_mean_confidence=mean_conf,
+            extracted=ExtractedDocument(merchant=merchant, total=total),
+            missing_fields=["invoice_number", "date", "items", "subtotal", "tax"],
+            warnings=[],
+            processing_time_ms=12.5,
+            preprocessing_applied=steps,
+            raw_text=raw_text,
+        )
+        return result, [ocr]
 
     def run(
         self,
@@ -35,20 +89,39 @@ class FakePipeline:
         self.calls.append((file_path, mode))
         if self.exc is not None:
             raise self.exc
-        input_type = InputType.PDF if file_path.suffix.lower() == ".pdf" else InputType.IMAGE
-        steps = ["grayscale", "denoise"] if mode == ExecutionMode.IMPROVED else []
-        return PipelineResult(
-            document_id=file_path.stem,
-            source_filename=file_path.name,
-            mode=mode,
-            input_type=input_type,
-            page_count=1,
-            ocr_mean_confidence=0.92 if mode == ExecutionMode.IMPROVED else 0.78,
-            extracted=ExtractedDocument(merchant="FreshMart", total=25.0),
-            missing_fields=["invoice_number", "date", "items", "subtotal", "tax"],
-            warnings=[],
-            processing_time_ms=12.5,
-            preprocessing_applied=steps,
+        result, _ = self._build_ocr_and_result(file_path, mode)
+        return result
+
+    def compare(self, file_path: Path) -> PipelineComparisonResult:
+        self.compare_calls += 1
+        self.calls.append((file_path, ExecutionMode.BASELINE))
+        if self.exc is not None:
+            raise self.exc
+        base_res, base_ocr = self._build_ocr_and_result(file_path, ExecutionMode.BASELINE)
+        self.calls.append((file_path, ExecutionMode.IMPROVED))
+        imp_res, imp_ocr = self._build_ocr_and_result(file_path, ExecutionMode.IMPROVED)
+        conflicts = detect_conflicts(
+            base_res,
+            imp_res,
+            baseline_ocr_results=base_ocr,
+            improved_ocr_results=imp_ocr,
+        )
+        base_conf = score_document_confidence(
+            base_res.extracted,
+            ocr_results=base_ocr,
+            warnings=base_res.warnings,
+        )
+        imp_conf = score_document_confidence(
+            imp_res.extracted,
+            ocr_results=imp_ocr,
+            warnings=imp_res.warnings,
+        )
+        return PipelineComparisonResult(
+            baseline=base_res,
+            improved=imp_res,
+            conflicts=conflicts,
+            baseline_confidence=base_conf,
+            improved_confidence=imp_conf,
         )
 
 
@@ -191,13 +264,68 @@ def test_compare_endpoint_runs_both_modes_and_cleans_temp_file(
     )
     assert resp.status_code == 200
     body = resp.json()
-    assert set(body.keys()) == {"baseline", "improved"}
+    assert set(body.keys()) == {
+        "baseline",
+        "improved",
+        "conflicts",
+        "baseline_confidence",
+        "improved_confidence",
+    }
     assert body["baseline"]["mode"] == "baseline"
     assert body["improved"]["mode"] == "improved"
+
+    conflicts = ConflictReport.model_validate(body["conflicts"])
+    assert conflicts.has_conflicts is False
+    assert conflicts.conflict_count == 0
+    assert len(conflicts.fields) == 7
+
+    base_conf = DocumentConfidence.model_validate(body["baseline_confidence"])
+    imp_conf = DocumentConfidence.model_validate(body["improved_confidence"])
+    assert set(base_conf.fields.keys()) == set(imp_conf.fields.keys())
+    assert imp_conf.mean_score >= base_conf.mean_score
+
+    assert fake.compare_calls == 1
     assert len(fake.calls) == 2
     assert fake.calls[0][0] == fake.calls[1][0]
     assert [c[1] for c in fake.calls] == [ExecutionMode.BASELINE, ExecutionMode.IMPROVED]
     assert not fake.calls[0][0].exists()
+    assert not fake.calls[0][0].parent.exists()
+
+
+def test_compare_endpoint_surfaces_conflicts_confidence_and_sanitizes_name(
+    client: TestClient,
+) -> None:
+    fake = FakePipeline(improved_total=30.0, improved_merchant="FreshMart Plus")
+    app.dependency_overrides[get_pipeline] = lambda: fake
+
+    resp = client.post(
+        "/compare",
+        files={"file": ("../../evil_cmp.png", b"png-data", "image/png")},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    conflicts = ConflictReport.model_validate(body["conflicts"])
+    assert conflicts.has_conflicts is True
+    assert conflicts.conflict_count == 2
+    conflicting = {f.field_name for f in conflicts.fields if f.conflict_detected}
+    assert conflicting == {"merchant", "total"}
+
+    total_conflict = next(f for f in conflicts.fields if f.field_name == "total")
+    assert total_conflict.baseline_value == 25.0
+    assert total_conflict.improved_value == 30.0
+    assert total_conflict.evidence.baseline.page_numbers == [1]
+    assert total_conflict.evidence.improved.page_numbers == [1]
+
+    base_conf = DocumentConfidence.model_validate(body["baseline_confidence"])
+    imp_conf = DocumentConfidence.model_validate(body["improved_confidence"])
+    assert base_conf.fields["merchant"].signals.present is True
+    assert imp_conf.fields["total"].signals.present is True
+
+    assert fake.compare_calls == 1
+    saved_path = fake.calls[0][0]
+    assert saved_path.name == "evil_cmp.png"
+    assert not saved_path.exists()
+    assert not saved_path.parent.exists()
 
 
 def test_compare_error_codes_and_no_leak(client: TestClient) -> None:

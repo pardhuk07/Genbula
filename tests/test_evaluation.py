@@ -8,20 +8,33 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from veridoc.confidence import (
+    DocumentConfidence,
+    FieldConfidence,
+    FieldConfidenceSignals,
+)
+from veridoc.conflict_detection import ConflictReport
 from veridoc.evaluation import (
     EVALUATED_FIELDS,
+    HIGH_CONFIDENCE_ERROR_THRESHOLD,
     ITEMS_COMPARISON_RULE,
+    ReliabilityReport,
     build_field_summary_dataframe,
     compare_modes,
     discover_raw_samples,
     evaluate_mode,
+    evaluate_mode_reliability,
+    evaluate_reliability,
     export_all_reports,
     export_comparison_report,
     export_evaluation_report,
+    export_reliability_report,
     load_ground_truth,
     main as evaluation_main,
     run_batch_evaluation,
+    summarize_conflicts,
 )
+from veridoc.pipeline import PipelineComparisonResult
 from veridoc.schemas import (
     ComparisonReport,
     EvaluationReport,
@@ -102,6 +115,19 @@ def test_numeric_tolerance_boundary() -> None:
     assert report_fail.field_metrics["subtotal"].correct == 0
     assert report_fail.field_metrics["tax"].correct == 1
     assert report_fail.field_metrics["total"].correct == 1
+
+
+def test_numeric_tolerance_exact_cent_ieee754_boundary() -> None:
+    # abs(100.01 - 100.00) is 0.010000000000005116 in IEEE-754 binary float.
+    gt = {"doc_1": _make_doc(subtotal=100.00, tax=100.00, total=100.00)}
+    pred = {"doc_1": _make_doc(subtotal=100.01, tax=100.011, total=99.99)}
+
+    report = evaluate_mode(pred, gt, ExecutionMode.IMPROVED)
+
+    assert report.field_metrics["subtotal"].correct == 1
+    assert report.field_metrics["total"].correct == 1
+    assert report.field_metrics["tax"].correct == 0
+    assert report.exact_match_accuracy == 0.0
 
 
 def test_items_sorted_order_and_duplicate_names() -> None:
@@ -565,3 +591,451 @@ def test_cli_happy_path_stdout_summary(
     assert "Evaluated 2 document(s)." in out
     assert (out_dir / "comparison_report.json").exists()
     assert (out_dir / "field_summary.csv").exists()
+
+
+def _make_pipeline_result(
+    doc_id: str,
+    mode: ExecutionMode,
+    extracted: ExtractedDocument,
+    warnings: list[str] | None = None,
+) -> PipelineResult:
+    return PipelineResult(
+        document_id=doc_id,
+        source_filename=f"{doc_id}.png",
+        mode=mode,
+        input_type=InputType.IMAGE,
+        page_count=1,
+        ocr_mean_confidence=0.95,
+        extracted=extracted,
+        missing_fields=[],
+        warnings=list(warnings) if warnings else [],
+        processing_time_ms=10.0,
+        preprocessing_applied=["grayscale"] if mode == ExecutionMode.IMPROVED else [],
+    )
+
+
+def _make_doc_confidence(
+    scores: dict[str, float] | None = None,
+    arithmetic_agrees: bool | None = True,
+    field_arithmetic: dict[str, bool | None] | None = None,
+    format_matches: dict[str, bool | None] | None = None,
+) -> DocumentConfidence:
+    score_map = scores or {}
+    arith_map = field_arithmetic or {}
+    fmt_map = format_matches or {}
+    fields: dict[str, FieldConfidence] = {}
+    for field_name in EVALUATED_FIELDS:
+        score = score_map.get(field_name, 0.95)
+        fields[field_name] = FieldConfidence(
+            field_name=field_name,
+            score=score,
+            signals=FieldConfidenceSignals(
+                present=score > 0.0,
+                format_match=fmt_map.get(field_name, True if score > 0.0 else None),
+                arithmetic_agrees=arith_map.get(field_name),
+            ),
+        )
+    mean_score = round(sum(f.score for f in fields.values()) / len(fields), 4)
+    return DocumentConfidence(
+        fields=fields,
+        mean_score=mean_score,
+        arithmetic_agrees=arithmetic_agrees,
+    )
+
+
+def _make_conflict_report(doc_id: str, conflict_count: int) -> ConflictReport:
+    return ConflictReport(
+        document_id=doc_id,
+        source_filename=f"{doc_id}.png",
+        has_conflicts=conflict_count > 0,
+        conflict_count=conflict_count,
+        fields=[],
+    )
+
+
+def test_evaluate_mode_reliability_validation_and_high_conf_errors() -> None:
+    gt = {
+        "d1": _make_doc(merchant="Store A", total=215.25),
+        "d2": _make_doc(merchant="Store B", total=100.00),
+        "d3": _make_doc(merchant="Store C", total=50.00),
+    }
+    # d1: explicit warning + wrong merchant at exact 0.80 boundary (counts)
+    #     + wrong total at 0.75 (below threshold, e.g. lowered by arithmetic mismatch)
+    # d2: no warnings, items arithmetic_agrees=False (counts as failed rule)
+    #     + wrong invoice_number at 0.7999 (below threshold)
+    # d3: no warnings, arithmetic_agrees=None (unavailable, NOT a failure),
+    #     format_match=False heuristic only (NOT a failure), correct values at 0.99
+    results = {
+        "d1": _make_pipeline_result(
+            "d1",
+            ExecutionMode.BASELINE,
+            _make_doc(merchant="Wrong A", total=225.25),
+            warnings=["Arithmetic mismatch: 205.00 + 10.25 != 225.25"],
+        ),
+        "d2": _make_pipeline_result(
+            "d2",
+            ExecutionMode.BASELINE,
+            _make_doc(merchant="Store B", invoice_number="BAD-1", total=100.00),
+            warnings=[],
+        ),
+        "d3": _make_pipeline_result(
+            "d3",
+            ExecutionMode.BASELINE,
+            _make_doc(merchant="Store C", total=50.00),
+            warnings=[],
+        ),
+    }
+    confs = {
+        "d1": _make_doc_confidence(
+            scores={"merchant": 0.80, "total": 0.75},
+            arithmetic_agrees=False,
+        ),
+        "d2": _make_doc_confidence(
+            scores={"invoice_number": 0.7999},
+            arithmetic_agrees=True,
+            field_arithmetic={"items": False},
+        ),
+        "d3": _make_doc_confidence(
+            scores={"merchant": 0.99},
+            arithmetic_agrees=None,
+            format_matches={"merchant": False},
+        ),
+    }
+
+    metrics = evaluate_mode_reliability(results, gt, confs, ExecutionMode.BASELINE)
+
+    assert HIGH_CONFIDENCE_ERROR_THRESHOLD == 0.80
+    assert metrics.mode == ExecutionMode.BASELINE
+    assert metrics.total_documents == 3
+    assert metrics.validation_failure_count == 2
+    assert metrics.validation_failure_documents == ["d1", "d2"]
+    assert metrics.high_confidence_threshold == 0.80
+    assert metrics.high_confidence_error_count == 1
+    assert [e.model_dump() for e in metrics.high_confidence_errors] == [
+        {"document_id": "d1", "field_name": "merchant", "score": 0.80}
+    ]
+
+
+def test_summarize_conflicts_counts_once_not_per_mode() -> None:
+    summary = summarize_conflicts(
+        {
+            "d2": _make_conflict_report("d2", 2),
+            "d1": _make_conflict_report("d1", 0),
+            "d3": _make_conflict_report("d3", 1),
+        }
+    )
+
+    assert summary.conflict_detection_count == 3
+    assert summary.documents_affected_count == 2
+    assert summary.affected_documents == ["d2", "d3"]
+
+
+def test_evaluate_reliability_and_export_keep_existing_keys_unchanged(
+    tmp_path: Path,
+) -> None:
+    gt = {
+        "d1": _make_doc(merchant="Alpha", total=215.25),
+        "d2": _make_doc(merchant="Beta", total=100.00),
+    }
+    base_d1 = _make_doc(merchant="Alpha Wrong", total=225.25)
+    imp_d1 = _make_doc(merchant="Alpha", total=215.25)
+    base_d2 = _make_doc(merchant="Beta", total=100.00)
+    imp_d2 = _make_doc(merchant="Beta.", total=100.00)
+
+    comparisons = {
+        "d1": PipelineComparisonResult(
+            baseline=_make_pipeline_result(
+                "d1",
+                ExecutionMode.BASELINE,
+                base_d1,
+                warnings=["Arithmetic mismatch: 205.00 + 10.25 != 225.25"],
+            ),
+            improved=_make_pipeline_result("d1", ExecutionMode.IMPROVED, imp_d1),
+            conflicts=_make_conflict_report("d1", 2),
+            baseline_confidence=_make_doc_confidence(
+                scores={"merchant": 0.92, "total": 0.75},
+                arithmetic_agrees=False,
+            ),
+            improved_confidence=_make_doc_confidence(arithmetic_agrees=True),
+        ),
+        "d2": PipelineComparisonResult(
+            baseline=_make_pipeline_result("d2", ExecutionMode.BASELINE, base_d2),
+            improved=_make_pipeline_result("d2", ExecutionMode.IMPROVED, imp_d2),
+            conflicts=_make_conflict_report("d2", 1),
+            baseline_confidence=_make_doc_confidence(arithmetic_agrees=True),
+            improved_confidence=_make_doc_confidence(
+                scores={"merchant": 0.99},
+                arithmetic_agrees=True,
+            ),
+        ),
+    }
+
+    rel_report = evaluate_reliability(comparisons, gt)
+
+    assert rel_report.baseline.validation_failure_count == 1
+    assert rel_report.baseline.high_confidence_error_count == 1
+    assert rel_report.baseline.high_confidence_errors[0].field_name == "merchant"
+    assert rel_report.improved.validation_failure_count == 0
+    assert rel_report.improved.high_confidence_error_count == 1
+    assert rel_report.improved.high_confidence_errors[0].document_id == "d2"
+    assert rel_report.improved.high_confidence_errors[0].score == 0.99
+    assert rel_report.conflict_detection.conflict_detection_count == 3
+    assert rel_report.conflict_detection.documents_affected_count == 2
+    assert "0.80" in rel_report.threshold_note
+    assert "arithmetic mismatch" in rel_report.threshold_note.lower()
+
+    # Existing EvaluationReport and ComparisonReport keys remain unchanged.
+    base_eval = evaluate_mode({"d1": base_d1, "d2": base_d2}, gt, ExecutionMode.BASELINE)
+    imp_eval = evaluate_mode({"d1": imp_d1, "d2": imp_d2}, gt, ExecutionMode.IMPROVED)
+    comp_eval = compare_modes(base_eval, imp_eval)
+    assert set(base_eval.model_dump().keys()) == {
+        "mode",
+        "total_documents",
+        "exact_match_count",
+        "exact_match_accuracy",
+        "missing_field_rate",
+        "field_metrics",
+        "per_document",
+    }
+    assert set(comp_eval.model_dump().keys()) == {
+        "baseline",
+        "improved",
+        "exact_match_delta",
+        "field_accuracy_deltas",
+        "generated_at",
+    }
+
+    rel_path = export_reliability_report(rel_report, tmp_path)
+    assert rel_path == tmp_path / "reliability_report.json"
+    loaded = ReliabilityReport.model_validate_json(rel_path.read_text(encoding="utf-8"))
+    assert loaded.conflict_detection.conflict_detection_count == 3
+    assert loaded.high_confidence_threshold == 0.80
+
+
+def test_evaluate_reliability_validation_errors() -> None:
+    gt = {"d1": _make_doc()}
+    res = _make_pipeline_result("d1", ExecutionMode.BASELINE, _make_doc())
+    conf = _make_doc_confidence()
+
+    with pytest.raises(ValueError, match="between 0.0 and 1.0"):
+        evaluate_mode_reliability(
+            {"d1": res},
+            gt,
+            {"d1": conf},
+            ExecutionMode.BASELINE,
+            high_confidence_threshold=1.5,
+        )
+
+    with pytest.raises(ValueError, match="Expected mode='improved'"):
+        evaluate_mode_reliability(
+            {"d1": res},
+            gt,
+            {"d1": conf},
+            ExecutionMode.IMPROVED,
+        )
+
+    with pytest.raises(ValueError, match="pipeline result"):
+        evaluate_mode_reliability({}, gt, {"d1": conf}, ExecutionMode.BASELINE)
+
+    missing_field_conf = DocumentConfidence(
+        fields={k: v for k, v in conf.fields.items() if k != "merchant"},
+        mean_score=0.9,
+        arithmetic_agrees=True,
+    )
+    wrong_res = _make_pipeline_result(
+        "d1",
+        ExecutionMode.BASELINE,
+        _make_doc(merchant="Other"),
+    )
+    with pytest.raises(ValueError, match="Missing confidence score for field 'merchant'"):
+        evaluate_mode_reliability(
+            {"d1": wrong_res},
+            gt,
+            {"d1": missing_field_conf},
+            ExecutionMode.BASELINE,
+        )
+
+    comp_no_conf = PipelineComparisonResult(
+        baseline=res,
+        improved=_make_pipeline_result("d1", ExecutionMode.IMPROVED, _make_doc()),
+        conflicts=_make_conflict_report("d1", 0),
+        baseline_confidence=None,
+        improved_confidence=conf,
+    )
+    with pytest.raises(ValueError, match="missing baseline_confidence"):
+        evaluate_reliability({"d1": comp_no_conf}, gt)
+
+
+class _FakeCompareBatchPipeline:
+    """Mock pipeline exposing compare() for CLI reliability integration tests."""
+
+    def __init__(
+        self,
+        comparisons: dict[str, PipelineComparisonResult],
+        fail_on_stem: str | None = None,
+        exc: Exception | None = None,
+    ) -> None:
+        self.comparisons = comparisons
+        self.fail_on_stem = fail_on_stem
+        self.exc = exc
+        self.calls: list[tuple[int, str]] = []
+
+    def compare(self, file_path: Path) -> PipelineComparisonResult:
+        self.calls.append((id(self), file_path.stem))
+        if self.exc is not None and (
+            self.fail_on_stem is None or file_path.stem == self.fail_on_stem
+        ):
+            raise self.exc
+        return self.comparisons[file_path.stem]
+
+
+def test_cli_compare_pipeline_exports_reliability_and_keeps_reports_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_dir, gt_dir, out_dir, _ = _setup_batch_dirs(tmp_path)
+    comparisons = {
+        "doc_a": PipelineComparisonResult(
+            baseline=_make_pipeline_result(
+                "doc_a",
+                ExecutionMode.BASELINE,
+                _make_doc(merchant="Wrong A", total=100.0),
+                warnings=["Arithmetic mismatch: example"],
+            ),
+            improved=_make_pipeline_result(
+                "doc_a",
+                ExecutionMode.IMPROVED,
+                _make_doc(merchant="Store A", total=100.0),
+            ),
+            conflicts=_make_conflict_report("doc_a", 1),
+            baseline_confidence=_make_doc_confidence(
+                scores={"merchant": 0.90},
+                arithmetic_agrees=True,
+            ),
+            improved_confidence=_make_doc_confidence(arithmetic_agrees=True),
+        ),
+        "doc_b": PipelineComparisonResult(
+            baseline=_make_pipeline_result(
+                "doc_b",
+                ExecutionMode.BASELINE,
+                _make_doc(merchant="Store B", total=200.0),
+            ),
+            improved=_make_pipeline_result(
+                "doc_b",
+                ExecutionMode.IMPROVED,
+                _make_doc(merchant="Store B", total=200.0),
+            ),
+            conflicts=_make_conflict_report("doc_b", 0),
+            baseline_confidence=_make_doc_confidence(arithmetic_agrees=True),
+            improved_confidence=_make_doc_confidence(arithmetic_agrees=True),
+        ),
+    }
+    fake_pipeline = _FakeCompareBatchPipeline(comparisons)
+    monkeypatch.setattr("veridoc.pipeline.VeriDocPipeline", lambda: fake_pipeline)
+
+    exit_code = evaluation_main(
+        ["--raw-dir", str(raw_dir), "--ground-truth-dir", str(gt_dir), "--output-dir", str(out_dir)]
+    )
+    out = capsys.readouterr().out
+
+    assert exit_code == 0
+    assert "Evaluated 2 document(s)." in out
+    assert len(fake_pipeline.calls) == 2
+    assert len({call[0] for call in fake_pipeline.calls}) == 1
+
+    base_loaded = EvaluationReport.model_validate_json(
+        (out_dir / "evaluation_baseline.json").read_text(encoding="utf-8")
+    )
+    imp_loaded = EvaluationReport.model_validate_json(
+        (out_dir / "evaluation_improved.json").read_text(encoding="utf-8")
+    )
+    comp_loaded = ComparisonReport.model_validate_json(
+        (out_dir / "comparison_report.json").read_text(encoding="utf-8")
+    )
+    rel_loaded = ReliabilityReport.model_validate_json(
+        (out_dir / "reliability_report.json").read_text(encoding="utf-8")
+    )
+    df = pd.read_csv(out_dir / "field_summary.csv")
+
+    assert set(base_loaded.model_dump().keys()) == {
+        "mode",
+        "total_documents",
+        "exact_match_count",
+        "exact_match_accuracy",
+        "missing_field_rate",
+        "field_metrics",
+        "per_document",
+    }
+    assert set(imp_loaded.model_dump().keys()) == set(base_loaded.model_dump().keys())
+    assert set(comp_loaded.model_dump().keys()) == {
+        "baseline",
+        "improved",
+        "exact_match_delta",
+        "field_accuracy_deltas",
+        "generated_at",
+    }
+    assert list(df["field_name"]) == [*EVALUATED_FIELDS, "exact_match"]
+    assert rel_loaded.baseline.validation_failure_count == 1
+    assert rel_loaded.baseline.high_confidence_error_count == 1
+    assert rel_loaded.improved.validation_failure_count == 0
+    assert rel_loaded.conflict_detection.conflict_detection_count == 1
+    assert rel_loaded.conflict_detection.affected_documents == ["doc_a"]
+
+    from veridoc.evaluation import PerDocumentDiagnosticsReport
+
+    diag_path = out_dir / "per_document_diagnostics.json"
+    assert diag_path.exists()
+    diag_loaded = PerDocumentDiagnosticsReport.model_validate_json(
+        diag_path.read_text(encoding="utf-8")
+    )
+    assert diag_loaded.total_documents == 2
+    doc_a_diag = next(d for d in diag_loaded.documents if d.document_id == "doc_a")
+    assert doc_a_diag.baseline.extracted.merchant == "Wrong A"
+    assert doc_a_diag.improved.extracted.merchant == "Store A"
+    assert doc_a_diag.baseline.field_matches["merchant"] is False
+    assert doc_a_diag.improved.field_matches["merchant"] is True
+    assert doc_a_diag.baseline.preprocessing_applied == []
+    assert doc_a_diag.improved.preprocessing_applied == ["grayscale"]
+    assert doc_a_diag.baseline.warnings == ["Arithmetic mismatch: example"]
+    assert doc_a_diag.baseline.confidence_scores["merchant"] == 0.90
+
+
+def test_cli_compare_pipeline_failure_writes_no_reports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_dir, gt_dir, out_dir, _ = _setup_batch_dirs(tmp_path)
+    ok_comp = PipelineComparisonResult(
+        baseline=_make_pipeline_result("doc_a", ExecutionMode.BASELINE, _make_doc()),
+        improved=_make_pipeline_result("doc_a", ExecutionMode.IMPROVED, _make_doc()),
+        conflicts=_make_conflict_report("doc_a", 0),
+        baseline_confidence=_make_doc_confidence(),
+        improved_confidence=_make_doc_confidence(),
+    )
+    failing_pipeline = _FakeCompareBatchPipeline(
+        {"doc_a": ok_comp},
+        fail_on_stem="doc_b",
+        exc=RuntimeError("boom on second doc"),
+    )
+    monkeypatch.setattr("veridoc.pipeline.VeriDocPipeline", lambda: failing_pipeline)
+    code_1 = evaluation_main(
+        ["--raw-dir", str(raw_dir), "--ground-truth-dir", str(gt_dir), "--output-dir", str(out_dir)]
+    )
+    assert code_1 == 1
+    assert not out_dir.exists()
+
+    bad_comp = PipelineComparisonResult(
+        baseline=_make_pipeline_result("doc_a", ExecutionMode.BASELINE, _make_doc()),
+        improved=_make_pipeline_result("doc_a", ExecutionMode.IMPROVED, _make_doc()),
+        conflicts=_make_conflict_report("doc_a", 0),
+        baseline_confidence=None,
+        improved_confidence=_make_doc_confidence(),
+    )
+    bad_conf_pipeline = _FakeCompareBatchPipeline({"doc_a": bad_comp, "doc_b": ok_comp})
+    monkeypatch.setattr("veridoc.pipeline.VeriDocPipeline", lambda: bad_conf_pipeline)
+    code_2 = evaluation_main(
+        ["--raw-dir", str(raw_dir), "--ground-truth-dir", str(gt_dir), "--output-dir", str(out_dir)]
+    )
+    assert code_2 == 1
+    assert not out_dir.exists()

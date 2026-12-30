@@ -1,0 +1,25 @@
+{
+  "merchant": "METRO FRESH EXPRESS",
+  "invoice_number": null,
+  "date": "2026-11-21",
+  "items": [
+    {
+      "name": "Whole Grain Bagel",
+      "quantity": 2.0,
+      "price": 5.4
+    },
+    {
+      "name": "Greek Yogurt Cup",
+      "quantity": 2.0,
+      "price": 6.2
+    },
+    {
+      "name": "Herbal Tea Box",
+      "quantity": 1.0,
+      "price": 4.8
+    }
+  ],
+  "subtotal": 16.4,
+  "tax": 1.64,
+  "total": 18.04
+}

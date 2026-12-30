@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 import pytest
 
-from veridoc.pipeline import VeriDocPipeline
+from veridoc.pipeline import PipelineComparisonResult, VeriDocPipeline
 from veridoc.schemas import (
     ExecutionMode,
     ExtractedDocument,
@@ -17,6 +17,7 @@ from veridoc.schemas import (
     InputType,
     OCRResult,
     OCRToken,
+    PipelineResult,
 )
 
 
@@ -411,3 +412,131 @@ def test_partial_extraction_and_arithmetic_warning_preserved() -> None:
     assert result.extracted.total == 19.00
     assert result.missing_fields == ["invoice_number", "items"]
     assert result.warnings == ["Arithmetic mismatch: subtotal + tax (19.98) != total (19.00)."]
+
+
+def test_compare_detects_inv_105_vs_inv_150_with_page_numbers() -> None:
+    pdf_doc = IngestedDocument(
+        source_path="multi.pdf",
+        input_type=InputType.PDF,
+        pages=[
+            IngestedPage(page_number=1, image="page_1", source_path="multi.pdf"),
+            IngestedPage(page_number=2, image="page_2", source_path="multi.pdf"),
+        ],
+    )
+
+    class DualModeOCR:
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, int]] = []
+
+        def run(self, image: Any, page_number: int = 1) -> OCRResult:
+            self.calls.append((id(self), page_number))
+            is_imp = isinstance(image, dict) and image.get("preprocessed")
+            if page_number == 1:
+                return OCRResult(
+                    page_number=1,
+                    raw_text="Header Only",
+                    tokens=[OCRToken(text="Header", confidence=0.95)],
+                    mean_confidence=0.95,
+                )
+            inv = "INV-150" if is_imp else "INV-105"
+            return OCRResult(
+                page_number=2,
+                raw_text=f"Invoice No: {inv}",
+                tokens=[OCRToken(text=inv, confidence=0.9 if is_imp else 0.7)],
+                mean_confidence=0.9 if is_imp else 0.7,
+            )
+
+    class InvExtractor:
+        def extract_fields(
+            self,
+            ocr_text: str,
+            ocr_result: Optional[OCRResult] = None,
+        ) -> dict[str, Any]:
+            inv = "INV-150" if "INV-150" in ocr_text else "INV-105"
+            return {
+                "merchant": None,
+                "invoice_number": inv,
+                "date": None,
+                "items": [],
+                "subtotal": None,
+                "tax": None,
+                "total": None,
+            }
+
+    ocr = DualModeOCR()
+    preprocessor = FakePreprocessor(steps=["grayscale", "deskew"])
+    pipeline = VeriDocPipeline(
+        FakeLoader(pdf_doc),
+        preprocessor,
+        ocr,
+        InvExtractor(),
+        FakeValidator(),
+    )
+
+    comparison = pipeline.compare(Path("multi.pdf"))
+
+    assert isinstance(comparison, PipelineComparisonResult)
+    assert isinstance(comparison.baseline, PipelineResult)
+    assert isinstance(comparison.improved, PipelineResult)
+    assert comparison.baseline.mode == ExecutionMode.BASELINE
+    assert comparison.improved.mode == ExecutionMode.IMPROVED
+    assert comparison.baseline.preprocessing_applied == []
+    assert comparison.improved.preprocessing_applied == ["grayscale", "deskew"]
+    # Same OCR instance reused across all 4 page calls.
+    assert [c[1] for c in ocr.calls] == [1, 2, 1, 2]
+    assert len({c[0] for c in ocr.calls}) == 1
+
+    inv_conflict = next(
+        f for f in comparison.conflicts.fields if f.field_name == "invoice_number"
+    )
+    assert comparison.conflicts.has_conflicts is True
+    assert comparison.conflicts.conflict_count == 1
+    assert inv_conflict.conflict_detected is True
+    assert inv_conflict.baseline_value == "INV-105"
+    assert inv_conflict.improved_value == "INV-150"
+    assert inv_conflict.evidence.baseline.page_numbers == [2]
+    assert inv_conflict.evidence.improved.page_numbers == [2]
+    assert inv_conflict.evidence.baseline.matched_from == "token"
+    assert inv_conflict.evidence.improved.matched_from == "token"
+    assert "confidence" not in PipelineComparisonResult.model_fields
+
+
+def test_compare_reports_no_conflict_when_outputs_match() -> None:
+    class MatchingOCR:
+        def run(self, image: Any, page_number: int = 1) -> OCRResult:
+            return OCRResult(
+                page_number=page_number,
+                raw_text="FreshMart\nTotal 25.00",
+                tokens=[
+                    OCRToken(text="FreshMart", confidence=0.9),
+                    OCRToken(text="25.00", confidence=0.9),
+                ],
+                mean_confidence=0.9,
+            )
+
+    pipeline = VeriDocPipeline(
+        FakeLoader(_image_doc("match.png")),
+        FakePreprocessor(steps=["grayscale"]),
+        MatchingOCR(),
+        FakeExtractor(),
+        FakeValidator(),
+    )
+
+    comparison = pipeline.compare(Path("match.png"))
+    assert comparison.conflicts.has_conflicts is False
+    assert comparison.conflicts.conflict_count == 0
+    assert comparison.baseline.preprocessing_applied == []
+    assert comparison.improved.preprocessing_applied == ["grayscale"]
+
+
+def test_run_returns_pipeline_result_unchanged() -> None:
+    pipeline = VeriDocPipeline(
+        FakeLoader(_image_doc("single.png")),
+        FakePreprocessor(),
+        FakeOCREngine(),
+        FakeExtractor(),
+        FakeValidator(),
+    )
+    result = pipeline.run(Path("single.png"), mode=ExecutionMode.BASELINE)
+    assert isinstance(result, PipelineResult)
+    assert result.mode == ExecutionMode.BASELINE

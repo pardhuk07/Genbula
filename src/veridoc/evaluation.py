@@ -19,6 +19,23 @@ Implements fair comparison scoring rules from SPEC.md Section 9:
   the denominator, and a non-empty ground-truth ``items`` list paired with an
   empty predicted list counts as missed. If the denominator is ``0``,
   ``missing_field_rate`` returns ``0.0``.
+
+Companion reliability metrics (keeping ``EvaluationReport`` and
+``ComparisonReport`` keys unchanged):
+- ``validation_failure_count`` (per mode): documents with ``>= 1`` validation
+  warning (``PipelineResult.warnings``) or failed arithmetic check
+  (``arithmetic_agrees is False`` on summary or ``items`` when confidence is
+  provided). Format heuristics and missing fields alone are excluded.
+- ``conflict_detection_count`` (once, not per mode): total fields in conflict
+  and count of documents affected across Baseline vs. Improved pairs.
+- ``high_confidence_error_count`` (per mode): wrong fields (per
+  ``_score_field``) with confidence ``>= HIGH_CONFIDENCE_ERROR_THRESHOLD``
+  (``0.80``), listed with ``document_id``, ``field_name``, and ``score``.
+  Because ``veridoc.confidence`` applies ``W_ARITHMETIC = 0.25``, an arithmetic
+  mismatch sets ``arithmetic_score = 0.0`` and lowers money-field scores
+  (``subtotal``, ``tax``, ``total``, and ``items`` when item prices disagree
+  with subtotal or ``total - tax``), dropping an otherwise-perfect ``1.00``
+  field to ``0.75`` (below ``0.80``).
 """
 
 from __future__ import annotations
@@ -26,12 +43,13 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import pandas as pd
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from veridoc.ingestion import SUPPORTED_EXTENSIONS
 from veridoc.interfaces import PipelineProtocol
@@ -42,7 +60,13 @@ from veridoc.schemas import (
     ExtractedDocument,
     FieldMetric,
     LineItem,
+    PipelineResult,
 )
+
+if TYPE_CHECKING:
+    from veridoc.confidence import DocumentConfidence
+    from veridoc.conflict_detection import ConflictReport
+    from veridoc.pipeline import PipelineComparisonResult
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +80,96 @@ EVALUATED_FIELDS: tuple[str, ...] = (
     "total",
 )
 NUMERIC_TOLERANCE: float = 0.01
+NUMERIC_EPSILON: float = 1e-9
 ITEMS_COMPARISON_RULE: str = "sorted_by_normalized_name"
 DEFAULT_RAW_DIR: Path = Path("data") / "raw"
 DEFAULT_GROUND_TRUTH_DIR: Path = Path("data") / "ground_truth"
 DEFAULT_OUTPUT_DIR: Path = Path("data") / "outputs"
+HIGH_CONFIDENCE_ERROR_THRESHOLD: float = 0.80
+HIGH_CONFIDENCE_THRESHOLD_NOTE: str = (
+    "High-confidence errors are wrong fields (per _score_field matching rules) with "
+    "confidence >= 0.80. Arithmetic mismatches lower money-field confidence scores "
+    "(subtotal, tax, total, and items when item prices disagree with subtotal or "
+    "total - tax) via W_ARITHMETIC = 0.25 in confidence.py, reducing a field with "
+    "OCR=1.0 and format=1.0 from 1.00 to 0.75 (below the 0.80 threshold)."
+)
+
+
+class HighConfidenceError(BaseModel):
+    """A wrong extracted field whose confidence score met or exceeded the threshold."""
+
+    document_id: str
+    field_name: str
+    score: float = Field(..., ge=0.0, le=1.0)
+
+
+class ConflictDetectionSummary(BaseModel):
+    """Conflict detection counts computed once across Baseline vs. Improved pairs."""
+
+    conflict_detection_count: int = Field(..., ge=0)
+    documents_affected_count: int = Field(..., ge=0)
+    affected_documents: list[str] = Field(default_factory=list)
+
+
+class ModeReliabilityMetrics(BaseModel):
+    """Per-mode validation failure and high-confidence error metrics."""
+
+    mode: ExecutionMode
+    total_documents: int = Field(..., ge=0)
+    validation_failure_count: int = Field(..., ge=0)
+    validation_failure_documents: list[str] = Field(default_factory=list)
+    high_confidence_threshold: float = Field(
+        default=HIGH_CONFIDENCE_ERROR_THRESHOLD,
+        ge=0.0,
+        le=1.0,
+    )
+    high_confidence_error_count: int = Field(..., ge=0)
+    high_confidence_errors: list[HighConfidenceError] = Field(default_factory=list)
+
+
+class ReliabilityReport(BaseModel):
+    """Companion reliability report leaving EvaluationReport/ComparisonReport unchanged."""
+
+    baseline: ModeReliabilityMetrics
+    improved: ModeReliabilityMetrics
+    conflict_detection: ConflictDetectionSummary
+    high_confidence_threshold: float = Field(
+        default=HIGH_CONFIDENCE_ERROR_THRESHOLD,
+        ge=0.0,
+        le=1.0,
+    )
+    threshold_note: str = Field(default=HIGH_CONFIDENCE_THRESHOLD_NOTE)
+
+
+class PerDocumentModeDiagnostic(BaseModel):
+    """Per-document extraction and signal snapshot for failure triage."""
+
+    extracted: ExtractedDocument
+    field_matches: dict[str, bool] = Field(default_factory=dict)
+    missing_fields: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    preprocessing_applied: list[str] = Field(default_factory=list)
+    ocr_mean_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    confidence_scores: dict[str, float] = Field(default_factory=dict)
+    confidence_reasons: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class PerDocumentDiagnostic(BaseModel):
+    """Paired Baseline/Improved diagnostic record for one evaluated document."""
+
+    document_id: str
+    ground_truth: ExtractedDocument
+    conflict_fields: list[str] = Field(default_factory=list)
+    baseline: PerDocumentModeDiagnostic
+    improved: PerDocumentModeDiagnostic
+
+
+class PerDocumentDiagnosticsReport(BaseModel):
+    """Companion per-document diagnostic export for root-cause analysis."""
+
+    generated_at: str
+    total_documents: int = Field(..., ge=0)
+    documents: list[PerDocumentDiagnostic] = Field(default_factory=list)
 
 
 def _normalize_string(value: str) -> str:
@@ -82,7 +192,7 @@ def _values_match_number(pred: Optional[float], gt: Optional[float]) -> bool:
         return True
     if pred is None or gt is None:
         return False
-    return abs(pred - gt) <= NUMERIC_TOLERANCE
+    return abs(pred - gt) <= NUMERIC_TOLERANCE + NUMERIC_EPSILON
 
 
 def _item_sort_key(item: LineItem) -> tuple[str, bool, float, bool, float]:
@@ -260,6 +370,339 @@ def evaluate_mode(
         field_metrics=field_metrics,
         per_document=per_document,
     )
+
+
+def _check_matching_doc_ids(
+    expected_ids: set[str],
+    actual_ids: set[str],
+    label: str,
+) -> None:
+    """Raise ValueError if ``actual_ids`` does not match ``expected_ids``."""
+    missing_ids = sorted(expected_ids - actual_ids)
+    extra_ids = sorted(actual_ids - expected_ids)
+    if missing_ids or extra_ids:
+        parts: list[str] = []
+        if missing_ids:
+            parts.append(f"missing {label}: {missing_ids}")
+        if extra_ids:
+            parts.append(f"unexpected {label}: {extra_ids}")
+        raise ValueError(
+            f"Document IDs for {label} and ground truth must match exactly ("
+            + "; ".join(parts)
+            + ")."
+        )
+
+
+def _has_validation_failure(
+    result: PipelineResult,
+    confidence: Optional[DocumentConfidence] = None,
+) -> bool:
+    """Return True if a document has >= 1 validation warning or failed arithmetic rule.
+
+    Format heuristics and missing fields alone are intentionally excluded so
+    ``validation_failure_count`` captures explicit rule/warning failures.
+    """
+    if result.warnings:
+        return True
+    if confidence is not None:
+        if confidence.arithmetic_agrees is False:
+            return True
+        for field_conf in confidence.fields.values():
+            if field_conf.signals.arithmetic_agrees is False:
+                return True
+    return False
+
+
+def evaluate_mode_reliability(
+    results: Mapping[str, PipelineResult],
+    ground_truth: Mapping[str, ExtractedDocument],
+    confidences: Mapping[str, DocumentConfidence],
+    mode: ExecutionMode,
+    high_confidence_threshold: float = HIGH_CONFIDENCE_ERROR_THRESHOLD,
+) -> ModeReliabilityMetrics:
+    """Compute per-mode validation failure and high-confidence error metrics.
+
+    Counts:
+    - ``validation_failure_count``: documents with ``>= 1`` warning in
+      ``PipelineResult.warnings`` or ``arithmetic_agrees is False`` on the
+      summary or ``items`` confidence signals.
+    - ``high_confidence_error_count``: wrong fields (via ``_score_field``) with
+      confidence ``>= high_confidence_threshold`` (default ``0.80``), listed
+      with ``document_id``, ``field_name``, and ``score``. Note that in
+      ``veridoc.confidence``, arithmetic mismatches lower money-field scores
+      via ``W_ARITHMETIC = 0.25`` (e.g., ``1.00`` drops to ``0.75``).
+
+    Args:
+        results: Mapping of document_id -> PipelineResult for ``mode``.
+        ground_truth: Mapping of document_id -> expected ExtractedDocument.
+        confidences: Mapping of document_id -> DocumentConfidence for ``mode``.
+        mode: Execution mode represented by ``results`` and ``confidences``.
+        high_confidence_threshold: Inclusive threshold in ``[0.0, 1.0]``.
+
+    Returns:
+        ModeReliabilityMetrics for ``mode``.
+
+    Raises:
+        ValueError: If threshold is out of bounds, document IDs do not match,
+            a result mode mismatches, or a field confidence entry is missing.
+    """
+    if not (0.0 <= high_confidence_threshold <= 1.0):
+        raise ValueError(
+            "high_confidence_threshold must be between 0.0 and 1.0, "
+            f"got {high_confidence_threshold}."
+        )
+    gt_ids = set(ground_truth.keys())
+    _check_matching_doc_ids(gt_ids, set(results.keys()), "pipeline result(s)")
+    _check_matching_doc_ids(gt_ids, set(confidences.keys()), "confidence result(s)")
+
+    validation_failure_docs: list[str] = []
+    high_conf_errors: list[HighConfidenceError] = []
+
+    for doc_id in sorted(gt_ids):
+        result = results[doc_id]
+        if result.mode != mode:
+            raise ValueError(
+                f"Expected mode='{mode.value}' for document '{doc_id}', "
+                f"got '{result.mode.value}'."
+            )
+        doc_conf = confidences[doc_id]
+        gt_doc = ground_truth[doc_id]
+
+        if _has_validation_failure(result, doc_conf):
+            validation_failure_docs.append(doc_id)
+
+        for field_name in EVALUATED_FIELDS:
+            is_match, _, _ = _score_field(field_name, result.extracted, gt_doc)
+            if is_match:
+                continue
+            field_conf = doc_conf.fields.get(field_name)
+            if field_conf is None:
+                raise ValueError(
+                    f"Missing confidence score for field '{field_name}' "
+                    f"in document '{doc_id}' ({mode.value})."
+                )
+            if field_conf.score >= high_confidence_threshold:
+                high_conf_errors.append(
+                    HighConfidenceError(
+                        document_id=doc_id,
+                        field_name=field_name,
+                        score=field_conf.score,
+                    )
+                )
+
+    return ModeReliabilityMetrics(
+        mode=mode,
+        total_documents=len(gt_ids),
+        validation_failure_count=len(validation_failure_docs),
+        validation_failure_documents=validation_failure_docs,
+        high_confidence_threshold=high_confidence_threshold,
+        high_confidence_error_count=len(high_conf_errors),
+        high_confidence_errors=high_conf_errors,
+    )
+
+
+def summarize_conflicts(
+    conflict_reports: Mapping[str, ConflictReport],
+) -> ConflictDetectionSummary:
+    """Summarize field conflict counts once across Baseline vs. Improved pairs.
+
+    Args:
+        conflict_reports: Mapping of document_id -> ConflictReport.
+
+    Returns:
+        ConflictDetectionSummary with total fields in conflict and affected docs.
+    """
+    total_conflicts = 0
+    affected_docs: list[str] = []
+    for doc_id in sorted(conflict_reports.keys()):
+        report = conflict_reports[doc_id]
+        count = int(report.conflict_count)
+        total_conflicts += count
+        if count > 0 or report.has_conflicts:
+            affected_docs.append(doc_id)
+
+    return ConflictDetectionSummary(
+        conflict_detection_count=total_conflicts,
+        documents_affected_count=len(affected_docs),
+        affected_documents=affected_docs,
+    )
+
+
+def evaluate_reliability(
+    comparisons: Mapping[str, PipelineComparisonResult],
+    ground_truth: Mapping[str, ExtractedDocument],
+    high_confidence_threshold: float = HIGH_CONFIDENCE_ERROR_THRESHOLD,
+) -> ReliabilityReport:
+    """Compute companion reliability metrics from ``VeriDocPipeline.compare()`` outputs.
+
+    Leaves ``EvaluationReport`` and ``ComparisonReport`` schemas and keys
+    unchanged. Computes validation failures and high-confidence errors per mode,
+    and conflict detection counts once across Baseline vs. Improved pairs.
+
+    Args:
+        comparisons: Mapping of document_id -> PipelineComparisonResult.
+        ground_truth: Mapping of document_id -> expected ExtractedDocument.
+        high_confidence_threshold: Inclusive threshold in ``[0.0, 1.0]``
+            (default ``0.80``).
+
+    Returns:
+        ReliabilityReport for both modes plus single conflict summary.
+
+    Raises:
+        ValueError: If document IDs do not match or confidence scores are missing.
+    """
+    gt_ids = set(ground_truth.keys())
+    _check_matching_doc_ids(gt_ids, set(comparisons.keys()), "comparison result(s)")
+
+    baseline_results: dict[str, PipelineResult] = {}
+    improved_results: dict[str, PipelineResult] = {}
+    baseline_confs: dict[str, DocumentConfidence] = {}
+    improved_confs: dict[str, DocumentConfidence] = {}
+    conflict_reports: dict[str, ConflictReport] = {}
+
+    for doc_id in sorted(gt_ids):
+        comp = comparisons[doc_id]
+        if comp.baseline_confidence is None or comp.improved_confidence is None:
+            raise ValueError(
+                f"Document '{doc_id}' is missing baseline_confidence or "
+                "improved_confidence on PipelineComparisonResult."
+            )
+        baseline_results[doc_id] = comp.baseline
+        improved_results[doc_id] = comp.improved
+        baseline_confs[doc_id] = comp.baseline_confidence
+        improved_confs[doc_id] = comp.improved_confidence
+        conflict_reports[doc_id] = comp.conflicts
+
+    baseline_metrics = evaluate_mode_reliability(
+        baseline_results,
+        ground_truth,
+        baseline_confs,
+        ExecutionMode.BASELINE,
+        high_confidence_threshold=high_confidence_threshold,
+    )
+    improved_metrics = evaluate_mode_reliability(
+        improved_results,
+        ground_truth,
+        improved_confs,
+        ExecutionMode.IMPROVED,
+        high_confidence_threshold=high_confidence_threshold,
+    )
+    conflict_summary = summarize_conflicts(conflict_reports)
+
+    return ReliabilityReport(
+        baseline=baseline_metrics,
+        improved=improved_metrics,
+        conflict_detection=conflict_summary,
+        high_confidence_threshold=high_confidence_threshold,
+    )
+
+
+def export_reliability_report(
+    report: ReliabilityReport,
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
+) -> Path:
+    """Write a companion ``reliability_report.json`` without altering existing reports.
+
+    Args:
+        report: ReliabilityReport produced by ``evaluate_reliability``.
+        output_dir: Directory where ``reliability_report.json`` will be written.
+
+    Returns:
+        Path to the written JSON file.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / "reliability_report.json"
+    out_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    logger.info("Exported reliability report to %s", out_path)
+    return out_path
+
+
+def _build_mode_diagnostic(
+    result: PipelineResult,
+    gt_doc: ExtractedDocument,
+    doc_conf: Optional[DocumentConfidence],
+) -> PerDocumentModeDiagnostic:
+    """Build per-mode diagnostic snapshot without altering extracted values."""
+    field_matches: dict[str, bool] = {}
+    missing_fields: list[str] = []
+    for field_name in EVALUATED_FIELDS:
+        is_match, _, is_missing = _score_field(field_name, result.extracted, gt_doc)
+        field_matches[field_name] = is_match
+        if is_missing:
+            missing_fields.append(field_name)
+
+    confidence_scores = (
+        {name: fc.score for name, fc in doc_conf.fields.items()}
+        if doc_conf is not None
+        else {}
+    )
+    confidence_reasons = (
+        {name: list(fc.signals.reasons) for name, fc in doc_conf.fields.items()}
+        if doc_conf is not None
+        else {}
+    )
+    return PerDocumentModeDiagnostic(
+        extracted=result.extracted,
+        field_matches=field_matches,
+        missing_fields=missing_fields,
+        warnings=list(result.warnings),
+        preprocessing_applied=list(result.preprocessing_applied),
+        ocr_mean_confidence=result.ocr_mean_confidence,
+        confidence_scores=confidence_scores,
+        confidence_reasons=confidence_reasons,
+    )
+
+
+def build_per_document_diagnostics(
+    comparisons: Mapping[str, PipelineComparisonResult],
+    ground_truth: Mapping[str, ExtractedDocument],
+) -> PerDocumentDiagnosticsReport:
+    """Build companion per-document diagnostics from ``compare()`` outputs."""
+    gt_ids = set(ground_truth.keys())
+    _check_matching_doc_ids(gt_ids, set(comparisons.keys()), "comparison result(s)")
+
+    documents: list[PerDocumentDiagnostic] = []
+    for doc_id in sorted(gt_ids):
+        comp = comparisons[doc_id]
+        gt_doc = ground_truth[doc_id]
+        conflict_fields = [
+            fc.field_name for fc in comp.conflicts.fields if fc.conflict_detected
+        ]
+        documents.append(
+            PerDocumentDiagnostic(
+                document_id=doc_id,
+                ground_truth=gt_doc,
+                conflict_fields=conflict_fields,
+                baseline=_build_mode_diagnostic(
+                    comp.baseline,
+                    gt_doc,
+                    comp.baseline_confidence,
+                ),
+                improved=_build_mode_diagnostic(
+                    comp.improved,
+                    gt_doc,
+                    comp.improved_confidence,
+                ),
+            )
+        )
+
+    return PerDocumentDiagnosticsReport(
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        total_documents=len(documents),
+        documents=documents,
+    )
+
+
+def export_per_document_diagnostics(
+    report: PerDocumentDiagnosticsReport,
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
+) -> Path:
+    """Write companion ``per_document_diagnostics.json`` for failure triage."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / "per_document_diagnostics.json"
+    out_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    logger.info("Exported per-document diagnostics to %s", out_path)
+    return out_path
 
 
 def compare_modes(
@@ -541,6 +984,9 @@ def run_batch_evaluation(
 
     Validates all ground-truth files before running OCR and only writes output
     files after every sample finishes in both Baseline and Improved modes.
+    When ``pipeline`` implements ``compare()`` (as ``VeriDocPipeline`` does),
+    also computes and exports ``reliability_report.json`` without altering the
+    existing report schemas or files.
 
     Args:
         raw_dir: Root directory containing raw sample files.
@@ -563,19 +1009,38 @@ def run_batch_evaluation(
 
     baseline_preds: dict[str, ExtractedDocument] = {}
     improved_preds: dict[str, ExtractedDocument] = {}
+    comparisons: dict[str, PipelineComparisonResult] = {}
+    compare_fn = getattr(active_pipeline, "compare", None)
+    use_compare = callable(compare_fn)
 
     for sample_path in sample_paths:
         doc_id = sample_path.stem
-        base_res = active_pipeline.run(sample_path, mode=ExecutionMode.BASELINE)
-        imp_res = active_pipeline.run(sample_path, mode=ExecutionMode.IMPROVED)
-        baseline_preds[doc_id] = base_res.extracted
-        improved_preds[doc_id] = imp_res.extracted
+        if use_compare:
+            comp: PipelineComparisonResult = compare_fn(sample_path)
+            comparisons[doc_id] = comp
+            baseline_preds[doc_id] = comp.baseline.extracted
+            improved_preds[doc_id] = comp.improved.extracted
+        else:
+            base_res = active_pipeline.run(sample_path, mode=ExecutionMode.BASELINE)
+            imp_res = active_pipeline.run(sample_path, mode=ExecutionMode.IMPROVED)
+            baseline_preds[doc_id] = base_res.extracted
+            improved_preds[doc_id] = imp_res.extracted
 
     baseline_report = evaluate_mode(baseline_preds, ground_truth, ExecutionMode.BASELINE)
     improved_report = evaluate_mode(improved_preds, ground_truth, ExecutionMode.IMPROVED)
     comparison = compare_modes(baseline_report, improved_report)
 
+    reliability_report: Optional[ReliabilityReport] = None
+    diagnostics_report: Optional[PerDocumentDiagnosticsReport] = None
+    if use_compare:
+        reliability_report = evaluate_reliability(comparisons, ground_truth)
+        diagnostics_report = build_per_document_diagnostics(comparisons, ground_truth)
+
     export_all_reports(comparison, output_dir)
+    if reliability_report is not None:
+        export_reliability_report(reliability_report, output_dir)
+    if diagnostics_report is not None:
+        export_per_document_diagnostics(diagnostics_report, output_dir)
     return comparison
 
 

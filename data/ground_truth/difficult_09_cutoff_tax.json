@@ -1,0 +1,25 @@
+{
+  "merchant": "Redwood Office Essentials",
+  "invoice_number": "ROE-2026-0912",
+  "date": "2026-10-28",
+  "items": [
+    {
+      "name": "Sticky Index Tabs",
+      "quantity": 3.0,
+      "price": 180.0
+    },
+    {
+      "name": "Desk Organizer Mesh",
+      "quantity": 1.0,
+      "price": 420.0
+    },
+    {
+      "name": "Correction Tape Pack",
+      "quantity": 2.0,
+      "price": 160.0
+    }
+  ],
+  "subtotal": 760.0,
+  "tax": null,
+  "total": 798.0
+}

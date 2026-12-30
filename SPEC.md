@@ -250,8 +250,11 @@ Multipart file upload (`file`) + query/form parameter `mode` (`"baseline"` | `"i
 - **500 Internal Server Error:** Unexpected processing failure with structured error detail.
 
 ### `POST /compare`
-Multipart file upload (`file`). Runs **both** `baseline` and `improved` modes on the same uploaded document.
-- **200 OK:** Returns `{ "baseline": PipelineResult, "improved": PipelineResult }`.
+Multipart file upload (`file`). Calls `pipeline.compare()` to run **both** `baseline` and `improved` modes once each on the same uploaded document.
+- **200 OK:** Returns `{ "baseline": PipelineResult, "improved": PipelineResult, "conflicts": ConflictReport, "baseline_confidence": DocumentConfidence | null, "improved_confidence": DocumentConfidence | null }`. Existing `baseline` and `improved` fields are unchanged.
+- **400 Bad Request:** Unsupported file extension, invalid filename, or empty upload.
+- **422 Unprocessable Entity:** Corrupted/unreadable image or PDF.
+- **500 Internal Server Error:** Unexpected processing failure with structured error detail.
 
 ### `GET /evaluation/latest`
 Returns the latest saved `ComparisonReport` JSON from `data/outputs/`, or `404 Not Found` if no evaluation report has been generated yet.
